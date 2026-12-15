@@ -19,7 +19,7 @@ export interface CachedProvider {
   readonly manifest: SurfaceManifest;
 }
 
-const cache = new Map<string, CachedProvider[]>();
+const cache = new Map<string, { providers: CachedProvider[]; retryAt: number }>();
 const pending = new Map<string, Promise<CachedProvider[]>>();
 
 // Per (user, phoneline) parse of the host's inheritance-check error from the
@@ -58,27 +58,13 @@ export function getAllDialFailures(userId: string): readonly DialFailureInfo[] {
   return out;
 }
 
-// Coerce legacy manifest shapes into the current protocol. Older extension
-// builds returned `scope: {kind: "global"|"per_character"}` and carried
-// `item_kind` / `fields[]` on each surface. Without normalization, the new
-// external-* tools compare `surface.scope === "per_character"` against an
-// object and silently fall through, sending a global query for a per-character
-// surface; the system prompt also stringifies the object as `[object Object]`.
 function normaliseSurface(s: unknown): SurfaceDescriptor | null {
   if (!s || typeof s !== "object") return null;
   const raw = s as Record<string, unknown>;
   if (typeof raw["id"] !== "string" || typeof raw["label"] !== "string") return null;
   const description = typeof raw["description"] === "string" ? raw["description"] : "";
-  let scope: "global" | "per_character";
-  if (raw["scope"] === "global" || raw["scope"] === "per_character") {
-    scope = raw["scope"];
-  } else if (raw["scope"] && typeof raw["scope"] === "object") {
-    const k = (raw["scope"] as Record<string, unknown>)["kind"];
-    if (k === "global" || k === "per_character") scope = k;
-    else return null;
-  } else {
-    return null;
-  }
+  const scope = raw["scope"];
+  if (scope !== "global" && scope !== "per_character") return null;
   return { id: raw["id"], label: raw["label"], description, scope };
 }
 
@@ -93,7 +79,8 @@ function normaliseManifest(raw: unknown): SurfaceManifest | null {
   const surfaces: SurfaceDescriptor[] = [];
   for (const s of m["surfaces"]) {
     const normalised = normaliseSurface(s);
-    if (normalised !== null) surfaces.push(normalised);
+    if (!normalised) return null;
+    surfaces.push(normalised);
   }
   const out: SurfaceManifest = {
     extension: {
@@ -113,8 +100,9 @@ export async function discoverProviders(
   spindle: SpindleAPI,
   userId: string,
 ): Promise<CachedProvider[]> {
-  const cached = cache.get(userId);
-  if (cached) {
+  const previous = cache.get(userId);
+  if (previous && previous.retryAt > Date.now()) {
+    const cached = previous.providers;
     dlog(spindle, `phoneline.discover: cache hit for user=${userId} providers=${cached.length}`);
     return cached;
   }
@@ -124,21 +112,27 @@ export async function discoverProviders(
     return inflight;
   }
   dlog(spindle, `phoneline.discover: fresh discover for user=${userId} (no cache)`);
-  const p = (async () => {
+  let p!: Promise<CachedProvider[]>;
+  p = (async () => {
     const found: CachedProvider[] = [];
-    for (const entry of KNOWN_PHONELINES) {
+    const queue = [...KNOWN_PHONELINES];
+    for (const [index, entry] of queue.entries()) {
+      // Active-chat replay can reach the providers just after the first dial.
+      if (index === KNOWN_PHONELINES.length) await new Promise(resolve => setTimeout(resolve, 150));
+      if (index && pending.get(userId) !== p) return [];
       let rawManifest: unknown;
       try {
-        rawManifest = await dialDescribe(spindle, entry.identifier);
+        rawManifest = await dialDescribe(spindle, entry.identifier, userId);
+        if (pending.get(userId) !== p) return [];
         lastDialFailure.set(dialKey(userId, entry.identifier), null);
         dlog(spindle, `phoneline.discover: ${entry.identifier} dialDescribe ok`);
       } catch (err) {
+        if (pending.get(userId) !== p) return [];
         const msg = (err as Error).message;
+        if (!previous && index < KNOWN_PHONELINES.length && msg.includes("is not registered")) queue.push(entry);
         const parsed = parseInheritanceError(msg);
         lastDialFailure.set(dialKey(userId, entry.identifier), parsed ? { ...parsed, providerId: entry.identifier } : null);
-        // A not-registered endpoint just means the extension isn't installed:
-        // benign and spammy (fires on every discover). Only a parsed
-        // permission-inheritance failure is actionable, keep that at warn.
+        // Provider startup and absence both look like a missing endpoint.
         if (parsed) {
           try { spindle.log.warn(`phoneline.discover: ${entry.identifier} dialDescribe failed: ${msg}`); } catch {}
         } else {
@@ -164,31 +158,31 @@ export async function discoverProviders(
         ...manifest,
         extension: { ...manifest.extension, id: entry.identifier, name: entry.name },
       };
-      // Auto-approve. The user already explicitly granted both extensions the
-      // same permission set, and the host enforces permission parity before
-      // any dial reaches us. promptFn is retained on the signature for
-      // backward compatibility with existing callers; it's no longer invoked.
       const decision = await recordAutoApprovedPairing(spindle, userId, trusted);
       dlog(spindle, `phoneline.discover: ${entry.identifier} auto-approved hash=${decision.manifestHash.slice(0, 12)}`);
       found.push({ id: entry.identifier, manifest: trusted });
     }
-    cache.set(userId, found);
-    pending.delete(userId);
+    if (pending.get(userId) !== p) return [];
+    const retryAt = found.length < KNOWN_PHONELINES.length ? Date.now() + 5000 : Infinity;
+    cache.set(userId, { providers: found, retryAt });
     dlog(spindle, `phoneline.discover: complete user=${userId} providers=[${found.map((p) => p.id).join(",")}]`);
     return found;
   })();
   pending.set(userId, p);
-  return p;
+  try { return await p; } finally {
+    if (pending.get(userId) === p) pending.delete(userId);
+  }
 }
 
 export function invalidate(userId?: string): void {
-  if (userId === undefined) { cache.clear(); pending.clear(); return; }
+  if (userId === undefined) { cache.clear(); pending.clear(); lastDialFailure.clear(); return; }
+  for (const entry of KNOWN_PHONELINES) lastDialFailure.delete(dialKey(userId, entry.identifier));
   cache.delete(userId);
   pending.delete(userId);
 }
 
 export function getCached(userId: string): readonly CachedProvider[] {
-  return cache.get(userId) ?? [];
+  return cache.get(userId)?.providers ?? [];
 }
 
 export function findSurface(

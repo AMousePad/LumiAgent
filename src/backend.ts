@@ -45,7 +45,7 @@ import { revertEditWithCheck, revertEdit, writeFieldValue, revertMemoryEditsWith
 import { appendEntries, entriesView, findEntry, loadLedger, ledgerPath, persistLedgerNow, purgeAllRevertedInMemory, squashMessage } from "./state/ledger";
 import { characterScope, scopeKeyString, canRevertEdit } from "./types";
 import { isDebugLogging } from "./log";
-import { registerPhonelineProbe } from "./phoneline/probe";
+import { accountProbes } from "./phoneline/probe";
 import { applySinglePatch, sha256 as patchSha256 } from "./state/patch-stack";
 import { type AgentSettings, DEFAULT_PERSONA, loadSettings, saveSettings, resolveWorkspaceCap, resolveToolOutputCapTokens, WORKSPACE_FILE_CAP_BYTES, DEFAULT_WORKSPACE_MAX_FILES, DEFAULT_TOOL_OUTPUT_CAP_TOKENS } from "./state/settings";
 import { loadUiPrefs, saveUiPrefs } from "./state/ui-prefs";
@@ -72,7 +72,6 @@ import {
   subscribeToMissingChanges,
   PERMISSION_PURPOSE,
 } from "./state/permissions";
-import { initHostVersionCheck, getHostVersionWarning } from "./state/version-check";
 import {
   chatIncludesCharacter,
   countChatsByCharacter,
@@ -271,6 +270,8 @@ function cancelFrontendRpcsForUser(userId: string, reason: string, frontendSessi
     if (pending.userId === userId && pending.frontendSessionId === frontendSessionId) rejectFrontendRpc(rpcId, reason, true);
   }
 }
+
+if (!spindle.host?.capabilities["account-scoped-rpc-pool-v1"]) throw new Error("LumiAgent requires account-scoped Shared RPC. Update Lumiverse.");
 
 spindle.on("FRONTEND_SESSION_CLOSED", (payload, userId) => {
   const sessionId = (payload as { frontendSessionId?: unknown } | null)?.frontendSessionId;
@@ -3231,6 +3232,7 @@ async function broadcastBridgeStatusForUser(userId: string): Promise<void> {
 }
 
 function captureUserId(userId: string): void {
+  probes.activate(userId);
   if (capturedUserIds.has(userId)) return;
   capturedUserIds.add(userId);
   if (isPermissionsLoaded()) {
@@ -3250,59 +3252,23 @@ function captureUserId(userId: string): void {
       await broadcastBridgeStatusForUser(userId);
     })();
   }
-  sendHostVersionWarning(userId);
-}
-
-// The version check is fire-and-forget at module load; a user's first message
-// can arrive before it resolves, so getHostVersionWarning() returns null and the
-// warning is lost. Factor the send so it can also be re-broadcast once the check
-// completes (see initHostVersionCheck chaining below).
-function sendHostVersionWarning(userId: string): void {
-  const warning = getHostVersionWarning();
-  if (!warning) return;
-  try {
-    send({
-      type: "host_version_warning",
-      hostVersion: warning.hostVersion,
-      minimum: warning.minimum,
-      message: warning.message,
-    }, userId);
-  } catch { /* */ }
 }
 
 void initPermissions({ info: (m) => log("info", m), warn: (m) => log("warn", m) });
-void initHostVersionCheck({ info: (m) => log("info", m), warn: (m) => log("warn", m) })
-  // Re-broadcast once the check resolves, in case a user connected before the
-  // version cache was populated (the warning would otherwise be lost).
-  .then(() => { for (const uid of capturedUserIds) sendHostVersionWarning(uid); })
-  .catch(() => { /* check failure already logged */ });
 
-// A successful probe signals that the caller's grants may have changed.
-// Re-dial to refresh the outbound bridge status as well.
-try {
-  registerPhonelineProbe(spindle, () => {
-    void (async () => {
-      try {
-        const { invalidate, discoverProviders } = await import("./phoneline/registry");
-        for (const userId of capturedUserIds) {
-          invalidate(userId);
-          await discoverProviders(spindle, userId);
-          await broadcastBridgeStatusForUser(userId);
-        }
-      } catch (err) {
-        log("warn", `phoneline_probe re-dial side effect failed: ${(err as Error).message}`);
-      }
-    })();
-  });
-} catch (err) {
-  log("warn", `phoneline_probe handle failed: ${(err as Error).message}`);
-}
+const probes = accountProbes(spindle, async userId => {
+  try {
+    const { invalidate, discoverProviders } = await import("./phoneline/registry");
+    invalidate(userId);
+    await discoverProviders(spindle, userId);
+    await broadcastBridgeStatusForUser(userId);
+  } catch (err) {
+    log("warn", `phoneline refresh failed: ${(err as Error).message}`);
+  }
+});
+spindle.on("CHAT_SWITCHED", (_, userId) => { if (userId) probes.activate(userId); });
+spindle.on("GENERATION_STARTED", (_, userId) => { if (userId) probes.activate(userId); });
 
-// On any perm change: broadcast the required-perms modal state, then
-// re-dial every known phoneline. Dial outcome is ground truth for the
-// bridge banner (declared-perm heuristics false-positive when both sides
-// revoke the same perm and the host check trivially passes on an empty
-// owner set).
 subscribeToMissingChanges((missing) => {
   broadcastMissingPermissions(missing);
   if (missing.length > 0) {
@@ -3310,18 +3276,7 @@ subscribeToMissingChanges((missing) => {
   } else {
     log("info", `permissions.changed: all required perms granted, broadcast empty set to ${capturedUserIds.size} user(s) to auto-dismiss`);
   }
-  void (async () => {
-    try {
-      const { invalidate, discoverProviders } = await import("./phoneline/registry");
-      for (const userId of capturedUserIds) {
-        invalidate(userId);
-        await discoverProviders(spindle, userId);
-        await broadcastBridgeStatusForUser(userId);
-      }
-    } catch (err) {
-      log("warn", `phoneline re-dial on perm change failed: ${(err as Error).message}`);
-    }
-  })();
+  probes.refreshAll();
 });
 
 spindle.onFrontendMessage(async (raw: unknown, userId: string, frontendSessionId?: string) => {
@@ -3329,6 +3284,7 @@ spindle.onFrontendMessage(async (raw: unknown, userId: string, frontendSessionId
     log("warn", `dropped message without userId`);
     return;
   }
+  if ((raw as { type?: unknown } | null)?.type === "lv_host_check") { probes.activate(userId); return; }
   captureUserId(userId);
   const msg = raw as FrontendToBackend;
   try {

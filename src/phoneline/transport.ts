@@ -20,19 +20,15 @@ function makeCallId(): string {
   return `pl_${Date.now().toString(36)}_${callIdCounter}`;
 }
 
-let dialChain: Promise<unknown> = Promise.resolve();
-
-// Per-dial hard timeout. The chain is global, so a hung responder would
-// otherwise stall every user's chat.
+const dialChains = new Map<string, Promise<void>>();
 const DIAL_TIMEOUT_MS = 15_000;
 
-async function dial<T>(spindle: SpindleAPI, extId: string, request: PhoneLineRequest): Promise<T> {
+async function dial<T>(spindle: SpindleAPI, extId: string, request: PhoneLineRequest, userId = request.op === "describe" ? "" : request.userId): Promise<T> {
+  if (!spindle.host?.capabilities["account-scoped-rpc-pool-v1"]) throw new Error("Phone lines require account-scoped Shared RPC.");
   const existing = (request as { callId?: string }).callId;
   const enriched = { ...request, callId: existing ?? makeCallId() } as PhoneLineRequest;
-  // The request channel is a single global slot keyed only by extension id. The
-  // next dial's sync() must not overwrite it while THIS dial's read is still
-  // pending at the host, or the host reads back the wrong envelope. So advance
-  // the chain on the underlying read settling, NOT the timeout-raced result.
+  // Each account has one envelope slot shared by all of its providers.
+  const dialChain = dialChains.get(userId) ?? Promise.resolve();
   let readSettled: Promise<unknown> = Promise.resolve();
   const run = async (): Promise<T> => {
     // Without an explicit policy the host requires the responder to inherit
@@ -53,19 +49,24 @@ async function dial<T>(spindle: SpindleAPI, extId: string, request: PhoneLineReq
     }
   };
   const caller = dialChain.then(run, run);
-  // Gate the next dial on this dial's read settling, so a timed-out-but-still-
-  // pending read can't have its slot clobbered. But bound the wait with a grace
-  // window: a genuinely hung host read must NOT deadlock the global chain
-  // forever (the whole point of the per-dial timeout). Worst case the chain is
-  // held ~caller-timeout + grace, then released. readSettled never rejects.
-  const settleOrGrace = (): Promise<unknown> =>
-    Promise.race([readSettled, new Promise((res) => setTimeout(res, DIAL_TIMEOUT_MS))]);
-  dialChain = caller.then(settleOrGrace, settleOrGrace);
+  // A timed-out read can still consume the slot until it settles or grace expires.
+  const settleOrGrace = () => new Promise<void>(resolve => {
+    const timer = setTimeout(resolve, DIAL_TIMEOUT_MS);
+    void readSettled.then(() => { clearTimeout(timer); resolve(); });
+  });
+  const tail = caller.then(settleOrGrace, settleOrGrace).then(() => {
+    try { spindle.rpcPool.sync(PHONELINE_REQUEST_CHANNEL, null, { requires: ["characters"] }); }
+    catch (err) { spindle.log.warn(`phoneline cleanup failed: ${(err as Error).message}`); }
+  });
+  dialChains.set(userId, tail);
+  void tail.then(() => {
+    if (dialChains.get(userId) === tail) dialChains.delete(userId);
+  });
   return caller;
 }
 
-export function dialDescribe(spindle: SpindleAPI, extId: string): Promise<SurfaceManifest> {
-  return dial<SurfaceManifest>(spindle, extId, { op: "describe" });
+export function dialDescribe(spindle: SpindleAPI, extId: string, userId: string): Promise<SurfaceManifest> {
+  return dial<SurfaceManifest>(spindle, extId, { op: "describe" }, userId);
 }
 
 export function dialSystemPrompt(
