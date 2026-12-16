@@ -43,7 +43,7 @@ var __esm = (fn, res, err) => () => {
   return res;
 };
 
-// ../../LumiAgent/node_modules/requires-port/index.js
+// node_modules/requires-port/index.js
 var require_requires_port = __commonJS(function(exports, module) {
   module.exports = function required(port, protocol) {
     protocol = protocol.split(":")[0];
@@ -68,7 +68,7 @@ var require_requires_port = __commonJS(function(exports, module) {
   };
 });
 
-// ../../LumiAgent/node_modules/querystringify/index.js
+// node_modules/querystringify/index.js
 var require_querystringify = __commonJS(function(exports) {
   var has = Object.prototype.hasOwnProperty;
   var undef;
@@ -120,7 +120,7 @@ var require_querystringify = __commonJS(function(exports) {
   exports.parse = querystring;
 });
 
-// ../../LumiAgent/node_modules/url-parse/index.js
+// node_modules/url-parse/index.js
 var require_url_parse = __commonJS(function(exports, module) {
   var required = require_requires_port();
   var qs = require_querystringify();
@@ -976,7 +976,7 @@ ${txt.trim()}` : txt.trim());
 }
 var OTHER_LABEL = "Other", OTHER_MAX_ROWS = 14;
 
-// ../../LumiAgent/node_modules/modern-screenshot/dist/index.mjs
+// node_modules/modern-screenshot/dist/index.mjs
 function supportWebp(ownerDocument) {
   const canvas = ownerDocument?.createElement?.("canvas");
   if (canvas) {
@@ -2908,7 +2908,7 @@ function organizeSettings(root) {
   }
 }
 
-// ../../LumiAgent/node_modules/@tanstack/virtual-core/dist/esm/lazy-measurements.js
+// node_modules/@tanstack/virtual-core/dist/esm/lazy-measurements.js
 function getMeasurementKey(item) {
   return typeof item === "object" ? item.key : item;
 }
@@ -2944,7 +2944,7 @@ function createLazyMeasurementsView(cache, flat) {
   });
 }
 
-// ../../LumiAgent/node_modules/@tanstack/virtual-core/dist/esm/utils.js
+// node_modules/@tanstack/virtual-core/dist/esm/utils.js
 function memo(getDeps, fn, opts) {
   let deps = opts.initialDeps ?? [];
   let result;
@@ -3012,7 +3012,7 @@ var debounce = (targetWindow, fn, ms) => {
   });
 };
 
-// ../../LumiAgent/node_modules/@tanstack/virtual-core/dist/esm/scroll-classifier.js
+// node_modules/@tanstack/virtual-core/dist/esm/scroll-classifier.js
 function classifyScrollEvent({
   offset,
   isScrolling,
@@ -3083,7 +3083,7 @@ function flingCaught(samples) {
   return Math.abs(last.offset - from.offset) / (last.t - from.t) >= 0.05;
 }
 
-// ../../LumiAgent/node_modules/@tanstack/virtual-core/dist/esm/ios-gesture.js
+// node_modules/@tanstack/virtual-core/dist/esm/ios-gesture.js
 var _isIOSResult;
 var isIOSWebKit = () => {
   if (_isIOSResult !== undefined)
@@ -3200,7 +3200,7 @@ class IosGesture {
   }
 }
 
-// ../../LumiAgent/node_modules/@tanstack/virtual-core/dist/esm/index.js
+// node_modules/@tanstack/virtual-core/dist/esm/index.js
 var getRect = (element) => {
   const { clientWidth, clientHeight } = element;
   return { width: clientWidth, height: clientHeight };
@@ -4993,7 +4993,7 @@ function mountRecordPicker(root, options) {
   } };
 }
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/error.js
+// node_modules/tus-js-client/lib.esm/error.js
 function _typeof(o) {
   "@babel/helpers - typeof";
   return _typeof = typeof Symbol == "function" && typeof Symbol.iterator == "symbol" ? function(o) {
@@ -5154,7 +5154,7 @@ var DetailedError = /* @__PURE__ */ function(_Error) {
 }(/* @__PURE__ */ _wrapNativeSuper(Error));
 var error_default = DetailedError;
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/logger.js
+// node_modules/tus-js-client/lib.esm/logger.js
 var isEnabled = false;
 function log(msg) {
   if (!isEnabled)
@@ -5162,7 +5162,7 @@ function log(msg) {
   console.log(msg);
 }
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/noopUrlStorage.js
+// node_modules/tus-js-client/lib.esm/noopUrlStorage.js
 function _typeof2(o) {
   "@babel/helpers - typeof";
   return _typeof2 = typeof Symbol == "function" && typeof Symbol.iterator == "symbol" ? function(o) {
@@ -5237,7 +5237,7 @@ var NoopUrlStorage = /* @__PURE__ */ function() {
   }]);
 }();
 
-// ../../LumiAgent/node_modules/js-base64/base64.mjs
+// node_modules/js-base64/base64.mjs
 var version = "3.9.5";
 var VERSION = version;
 var _TD = typeof TextDecoder === "function" ? new TextDecoder("utf-8", { ignoreBOM: true }) : undefined;
@@ -5398,10 +5398,10 @@ var gBase64 = {
   extendBuiltins
 };
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/upload.js
+// node_modules/tus-js-client/lib.esm/upload.js
 var import_url_parse = __toESM(require_url_parse());
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/uuid.js
+// node_modules/tus-js-client/lib.esm/uuid.js
 function uuid() {
   return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function(c) {
     var r = Math.random() * 16 | 0;
@@ -5410,7 +5410,7 @@ function uuid() {
   });
 }
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/upload.js
+// node_modules/tus-js-client/lib.esm/upload.js
 function _regeneratorRuntime() {
   /*! regenerator-runtime -- Copyright (c) 2014-present, Facebook, Inc. -- license (MIT): https://github.com/facebook/regenerator/blob/main/LICENSE */
   _regeneratorRuntime = function _regeneratorRuntime() {
@@ -6586,13 +6586,13 @@ function splitSizeIntoParts(totalSize, partCount) {
 BaseUpload.defaultOptions = defaultOptions;
 var upload_default = BaseUpload;
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/browser/isReactNative.js
+// node_modules/tus-js-client/lib.esm/browser/isReactNative.js
 var isReactNative = function isReactNative() {
   return typeof navigator !== "undefined" && typeof navigator.product === "string" && navigator.product.toLowerCase() === "reactnative";
 };
 var isReactNative_default = isReactNative;
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/browser/uriToBlob.js
+// node_modules/tus-js-client/lib.esm/browser/uriToBlob.js
 function uriToBlob(uri) {
   return new Promise(function(resolve, reject) {
     var xhr = new XMLHttpRequest;
@@ -6609,13 +6609,13 @@ function uriToBlob(uri) {
   });
 }
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/browser/sources/isCordova.js
+// node_modules/tus-js-client/lib.esm/browser/sources/isCordova.js
 var isCordova = function isCordova() {
   return typeof window !== "undefined" && (typeof window.PhoneGap !== "undefined" || typeof window.Cordova !== "undefined" || typeof window.cordova !== "undefined");
 };
 var isCordova_default = isCordova;
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/browser/sources/readAsByteArray.js
+// node_modules/tus-js-client/lib.esm/browser/sources/readAsByteArray.js
 function readAsByteArray(chunk) {
   return new Promise(function(resolve, reject) {
     var reader = new FileReader;
@@ -6632,7 +6632,7 @@ function readAsByteArray(chunk) {
   });
 }
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/browser/sources/FileSource.js
+// node_modules/tus-js-client/lib.esm/browser/sources/FileSource.js
 function _typeof4(o) {
   "@babel/helpers - typeof";
   return _typeof4 = typeof Symbol == "function" && typeof Symbol.iterator == "symbol" ? function(o) {
@@ -6705,7 +6705,7 @@ var FileSource = /* @__PURE__ */ function() {
   }]);
 }();
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/browser/sources/StreamSource.js
+// node_modules/tus-js-client/lib.esm/browser/sources/StreamSource.js
 function _typeof5(o) {
   "@babel/helpers - typeof";
   return _typeof5 = typeof Symbol == "function" && typeof Symbol.iterator == "symbol" ? function(o) {
@@ -6841,7 +6841,7 @@ var StreamSource = /* @__PURE__ */ function() {
   }]);
 }();
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/browser/fileReader.js
+// node_modules/tus-js-client/lib.esm/browser/fileReader.js
 function _typeof6(o) {
   "@babel/helpers - typeof";
   return _typeof6 = typeof Symbol == "function" && typeof Symbol.iterator == "symbol" ? function(o) {
@@ -7242,7 +7242,7 @@ var FileReader2 = /* @__PURE__ */ function() {
   }]);
 }();
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/browser/fileSignature.js
+// node_modules/tus-js-client/lib.esm/browser/fileSignature.js
 function fingerprint(file, options) {
   if (isReactNative_default()) {
     return Promise.resolve(reactNativeFingerprint(file, options));
@@ -7266,7 +7266,7 @@ function hashCode(str) {
   return hash;
 }
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/browser/httpStack.js
+// node_modules/tus-js-client/lib.esm/browser/httpStack.js
 function _typeof7(o) {
   "@babel/helpers - typeof";
   return _typeof7 = typeof Symbol == "function" && typeof Symbol.iterator == "symbol" ? function(o) {
@@ -7429,7 +7429,7 @@ var Response = /* @__PURE__ */ function() {
   }]);
 }();
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/browser/urlStorage.js
+// node_modules/tus-js-client/lib.esm/browser/urlStorage.js
 function _typeof8(o) {
   "@babel/helpers - typeof";
   return _typeof8 = typeof Symbol == "function" && typeof Symbol.iterator == "symbol" ? function(o) {
@@ -7544,7 +7544,7 @@ var WebStorageUrlStorage = /* @__PURE__ */ function() {
   }]);
 }();
 
-// ../../LumiAgent/node_modules/tus-js-client/lib.esm/browser/index.js
+// node_modules/tus-js-client/lib.esm/browser/index.js
 function _typeof9(o) {
   "@babel/helpers - typeof";
   return _typeof9 = typeof Symbol == "function" && typeof Symbol.iterator == "symbol" ? function(o) {
@@ -11807,7 +11807,7 @@ function mountInlineContent(root, read, markdown = false) {
   };
   render(root, 0, true);
 }
-// ../../LumiAgent/node_modules/diff/libesm/diff/base.js
+// node_modules/diff/libesm/diff/base.js
 class Diff {
   diff(oldStr, newStr, options = {}) {
     let callback;
@@ -12007,7 +12007,7 @@ class Diff {
   }
 }
 
-// ../../LumiAgent/node_modules/diff/libesm/util/string.js
+// node_modules/diff/libesm/util/string.js
 function longestCommonPrefix(str1, str2) {
   let i;
   for (i = 0;i < str1.length && i < str2.length; i++) {
@@ -12135,7 +12135,7 @@ function leadingAndTrailingWs(string, segmenter) {
   return [head, tail];
 }
 
-// ../../LumiAgent/node_modules/diff/libesm/diff/word.js
+// node_modules/diff/libesm/diff/word.js
 var extendedWordChars = "a-zA-Z0-9_\\u{AD}\\u{C0}-\\u{D6}\\u{D8}-\\u{F6}\\u{F8}-\\u{2C6}\\u{2C8}-\\u{2D7}\\u{2DE}-\\u{2FF}\\u{1E00}-\\u{1EFF}";
 var tokenizeIncludingWhitespace = new RegExp(`[${extendedWordChars}]+|\\s+|[^${extendedWordChars}]`, "ug");
 
@@ -12274,7 +12274,7 @@ function diffWordsWithSpace(oldStr, newStr, options) {
   return wordsWithSpaceDiff.diff(oldStr, newStr, options);
 }
 
-// ../../LumiAgent/node_modules/diff/libesm/diff/line.js
+// node_modules/diff/libesm/diff/line.js
 class LineDiff extends Diff {
   constructor() {
     super(...arguments);
@@ -21396,7 +21396,7 @@ function drawGuide(canvas, t, guide = "switch") {
 }
 
 // src/host-update.ts
-function showUpdate(host, branch) {
+function showUpdate(host, branch, desktop = false) {
   const name = host.manifest.name;
   const existing = document.querySelector("[data-lv-staging-guide]");
   const others = existing?.shadowRoot?.querySelector(".others");
@@ -21413,8 +21413,9 @@ function showUpdate(host, branch) {
     };
   }
   const localApk = window.__LUMIVERSE_ANDROID_LOCAL__ === true;
-  const warning = localApk ? "Error! This extension needs a newer Lumiverse Android app. Your server runs on this device and updates with the APK." : branch === "main" ? "Error! Please update your Lumiverse build. If you are up to date but still getting this error, you are on the wrong branch! Please switch to the staging branch of Lumiverse. You can do this in your operator settings menu. See the discord for help." : branch === "staging" ? "Error! Your Lumiverse staging build needs an update. Ask the server owner to open Settings → Operator and select Check for Updates. If no update is available, see the Discord for help." : "Error! Please update Lumiverse. We couldn’t confirm your branch. Ask the server owner to check Settings → Operator. If Branch says main, see the staging guide below.";
-  const modal = host.ui.showModal({ title: name + " · Lumiverse update required", width: localApk ? 500 : 680, maxHeight: 810 });
+  const appHosted = localApk || desktop;
+  const warning = localApk ? "Error! This extension needs a newer Lumiverse Android app. Your server runs on this device and updates with the APK." : desktop ? "Error! This extension needs a newer version of Lumiverse Desktop. The server is built into the app, so update the app on the computer running it." : branch === "main" ? "Error! Please update your Lumiverse build. If you are up to date but still getting this error, you are on the wrong branch! Please switch to the staging branch of Lumiverse. You can do this in your operator settings menu. See the discord for help." : branch === "staging" ? "Error! Your Lumiverse staging build needs an update. Ask the server owner to open Settings → Operator and select Check for Updates. If no update is available, see the Discord for help." : "Error! Please update Lumiverse. We couldn’t confirm your branch. Ask the server owner to check Settings → Operator. If Branch says main, see the staging guide below.";
+  const modal = host.ui.showModal({ title: name + " · Lumiverse update required", width: appHosted ? 500 : 680, maxHeight: 810 });
   const root = modal.root;
   root.dataset.lvStagingGuide = name;
   const pane = root.attachShadow({ mode: "open" });
@@ -21470,7 +21471,21 @@ function showUpdate(host, branch) {
     <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M10 4a2.3 2.3 0 0 1 4 0l8 14a2.2 2.2 0 0 1-2 3H4a2.2 2.2 0 0 1-2-3Z"/><path d="M12 9v4m0 4v.1"/></svg>
     <div><strong>${warning.slice(0, 6)}</strong>${warning.slice(6)}</div>
   </div>
-  ${localApk ? `
+  ${desktop && !localApk ? `
+  <section class="apk">
+    <h4><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 6v6m-3-3 3 3 3-3M8 21h8M12 17v4"/></svg>Update Lumiverse Desktop</h4>
+    <ol>
+      <li>Click the <b>Lumiverse icon</b> in the system tray, or in the menu bar on macOS. On Windows it may be behind the <b>^</b> arrow.</li>
+      <li>Open <b>Desktop Updates</b> and choose <b>Check for Desktop Updates</b>.</li>
+      <li>If an update is available, open <b>Desktop Updates</b> again and choose <b>Update to</b> the new version.</li>
+      <li>Save your work, then select <b>Update and restart</b>. The server restarts for everyone.</li>
+    </ol>
+    <p>No update found? Set <b>Update Channel</b> to <b>Nightly</b> in the same menu and check again. If the menu says updates are unavailable, install the newest nightly from the releases page.</p>
+  </section>
+  <div class="footer">
+    <a class="releases" href="https://github.com/prolix-oc/Lumiverse/releases?q=%22Lumiverse+Desktop%22" target="_blank" rel="noopener noreferrer">Official Desktop releases</a>
+    <button class="close">Got it</button>
+  </div>` : localApk ? `
   <section class="apk">
     <h4><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><rect x="5" y="1.5" width="14" height="21" rx="3"/><path d="M12 6v8m-3-3 3 3 3-3M11 19h2"/></svg>Update the Android app</h4>
     <ol>
@@ -21522,8 +21537,45 @@ function showUpdate(host, branch) {
   modal.onDismiss(() => root.removeEventListener("keydown", escape));
   root.tabIndex = -1;
   root.focus({ preventScroll: true });
-  if (!localApk)
+  if (!appHosted)
     setupPlayer(pane, modal, branch);
+  return () => modal.dismiss();
+}
+async function hasDesktopServer() {
+  try {
+    const response = await fetch("/api/v1/system/info", { signal: AbortSignal.timeout(3000) });
+    if (!response.ok)
+      return false;
+    const info = await response.json();
+    return info?.backend?.distribution === "bundled" && info.os?.platform !== "android";
+  } catch {
+    return false;
+  }
+}
+function showFailure(host, error) {
+  const name = host.manifest.name;
+  const modal = host.ui.showModal({ title: name + (error === undefined ? " · Not responding" : " · Failed to start"), width: 500, maxHeight: 640 });
+  const pane = modal.root.attachShadow({ mode: "open" });
+  pane.innerHTML = `<style>
+    :host{display:block;color:var(--lumiverse-text,#ebebf5);font:400 15px/1.55 "Segoe UI",system-ui,sans-serif}
+    p{margin:3px 3px 12px;overflow-wrap:anywhere}
+    pre{margin:0 3px 14px;padding:10px 12px;max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:9px;background:#8580ac20;font:13px/1.5 ui-monospace,Consolas,monospace}
+    .footer{display:flex;justify-content:flex-end}
+    button{appearance:none;border:0;cursor:pointer;border-radius:9px;font:650 14px/1.55 "Segoe UI",system-ui,sans-serif;background:#c7b8ff;color:#211935;padding:9px 24px}
+    button:focus-visible{outline:3px solid #9b87f3;outline-offset:3px}
+    [hidden]{display:none}
+  </style>
+  <p role="alert"><strong>Error!</strong> <span></span></p>
+  <pre hidden></pre>
+  <p>Open the <b>Extensions</b> panel, select <b>Restart</b> on this extension, then reload this page. If it keeps failing, check for an extension update and report the error to its developer.</p>
+  <div class="footer"><button>Got it</button></div>`;
+  pane.querySelector("span").textContent = error === undefined ? name + " has not responded for a minute. It may have crashed, or the server may still be starting. This message closes if it recovers." : name + " crashed while starting, so its features are unavailable.";
+  if (error) {
+    const details = pane.querySelector("pre");
+    details.textContent = error;
+    details.hidden = false;
+  }
+  pane.querySelector("button").onclick = () => modal.dismiss();
   return () => modal.dismiss();
 }
 function setupPlayer(pane, modal, branch) {
@@ -21626,6 +21678,12 @@ function checkHost(host, mount) {
   let teardown;
   const pending = [];
   const listeners = new Set;
+  function fail(error) {
+    state = "failed";
+    pending.length = 0;
+    listeners.clear();
+    teardown = showFailure(host, error);
+  }
   function deliver(raw) {
     for (const fn of [...listeners]) {
       try {
@@ -21636,7 +21694,7 @@ function checkHost(host, mount) {
     }
   }
   const off = host.onBackendMessage((raw) => {
-    if (state === "closed" || state === "blocked")
+    if (state === "closed" || state === "blocked" || state === "failed")
       return;
     const reply = raw;
     if (reply?.type !== "lv_host_support") {
@@ -21652,10 +21710,19 @@ function checkHost(host, mount) {
     if (state !== "waiting" || typeof reply.supported !== "boolean")
       return;
     clearTimeout(timer);
+    teardown?.();
+    teardown = undefined;
     if (!reply.supported) {
       state = "blocked";
       pending.length = 0;
-      teardown = showUpdate(host, reply.branch);
+      hasDesktopServer().then((desktop) => {
+        if (state === "blocked")
+          teardown = showUpdate(host, reply.branch, desktop);
+      });
+      return;
+    }
+    if (typeof reply.error === "string") {
+      fail(reply.error);
       return;
     }
     state = "starting";
@@ -21667,15 +21734,24 @@ function checkHost(host, mount) {
         };
       } }
     });
-    teardown = mount(app);
+    try {
+      teardown = mount(app);
+    } catch (err) {
+      console.error("Extension failed to start", err);
+      fail(err instanceof Error ? err.message : String(err));
+      return;
+    }
     for (const message of pending)
       deliver(message);
     pending.length = 0;
     state = "ready";
   });
+  let probes = 0;
   function probe(delay) {
     if (state !== "waiting")
       return;
+    if (++probes === 10)
+      teardown = showFailure(host);
     timer = setTimeout(() => probe(Math.min(1e4, delay * 2)), delay);
     host.sendToBackend({ type: "lv_host_check" });
   }
