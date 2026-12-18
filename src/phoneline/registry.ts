@@ -12,6 +12,7 @@ export const KNOWN_PHONELINES: ReadonlyArray<{ identifier: string; name: string 
   { identifier: "lumicache", name: "LumiCache" },
   { identifier: "another_one", name: "Concurrent Alternate Trajectories" },
   { identifier: "lumi_books", name: "LumiBooks" },
+  { identifier: "persona_studio", name: "Persona Studio" },
 ];
 
 export interface CachedProvider {
