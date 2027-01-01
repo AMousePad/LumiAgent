@@ -1,6 +1,7 @@
 import type { GenerationReasoningOverrideDTO, SpindleAPI, StreamChunkDTO } from "lumiverse-spindle-types";
 import type { LlmMessage, ToolCall, ToolSchema } from "../types";
 import { dlog } from "../log";
+import { InlineReasoningParser, type InlineReasoningSegment } from "./inline-reasoning";
 
 export interface LlmCallInput {
   readonly messages: readonly LlmMessage[];
@@ -23,7 +24,11 @@ export interface LlmFinalResponse {
 export type LlmStreamEvent =
   | { type: "token"; token: string }
   | { type: "reasoning"; token: string }
+  // Text streamed so far in this response was reasoning whose opening tag the provider omitted.
+  | { type: "reclassify" }
   | { type: "done"; response: LlmFinalResponse };
+
+const TRUNCATED_FINISH_REASONS: ReadonlySet<string> = new Set(["max_tokens", "length", "content_filter", "safety"]);
 
 export async function* runLlmStream(
   spindle: SpindleAPI,
@@ -51,6 +56,8 @@ export async function* runLlmStream(
   let reasoningChars = 0;
   let sawDone = false;
   let lastChunkType = "<none>";
+  const inline = new InlineReasoningParser();
+  let nativeReasoning = "";
 
   for await (const raw of stream) {
     const chunk = raw as StreamChunkDTO;
@@ -58,10 +65,11 @@ export async function* runLlmStream(
     if (chunk.type === "token") {
       tokenChunks++;
       tokenChars += chunk.token.length;
-      if (chunk.token.length > 0) yield { type: "token", token: chunk.token };
+      if (chunk.token.length > 0) yield* inline.push(chunk.token);
     } else if (chunk.type === "reasoning") {
       reasoningChunks++;
       reasoningChars += chunk.token.length;
+      nativeReasoning += chunk.token;
       if (chunk.token.length > 0) yield { type: "reasoning", token: chunk.token };
     } else if (chunk.type === "done") {
       sawDone = true;
@@ -74,12 +82,20 @@ export async function* runLlmStream(
         `token_chars_streamed=${tokenChars}(${tokenChunks} chunks) ` +
         `usage=${chunk.usage ? `p${chunk.usage.prompt_tokens}/c${chunk.usage.completion_tokens}/t${chunk.usage.total_tokens}` : "<none>"}`,
       );
+      const trailing: InlineReasoningSegment[] = inline.finish(
+        !chunk.tool_calls?.length && !TRUNCATED_FINISH_REASONS.has(chunk.finish_reason),
+      );
+      yield* trailing;
+      const reasoning = inline.sawTags
+        ? [chunk.reasoning ?? nativeReasoning, inline.reasoning].filter((part) => part.trim().length > 0).join("\n") || undefined
+        : chunk.reasoning;
       const response: LlmFinalResponse = {
-        content: chunk.content,
+        content: inline.sawTags ? inline.content : chunk.content,
         finish_reason: chunk.finish_reason,
         tool_calls: chunk.tool_calls ?? [],
+        ...(reasoning !== undefined ? { reasoning } : {}),
       };
-      if (chunk.reasoning !== undefined) (response as { reasoning?: string }).reasoning = chunk.reasoning;
+      if (inline.sawTags) dlog(spindle, `llm.stream inline reasoning separated: reasoning_chars=${inline.reasoning.length} content_chars=${inline.content.length}`);
       // Some providers (GLM-5.1:thinking via NanoGPT, certain OpenAI-compat
       // gateways) omit usage on streaming or report zeros. Treat all-zero as
       // missing so the loop's fallback path runs.

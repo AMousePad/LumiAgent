@@ -64,7 +64,7 @@ export const MESSAGE_STYLES = `
 .la-tool-body pre { max-height:240px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
 .la-reasoning { border:0; background:none; margin:8px 0; padding:0; }
 .la-reasoning-toggle { border:0; background:transparent; color:var(--lumiverse-text-muted); font:inherit; font-size:11px; min-height:32px; padding:5px 0; cursor:pointer; }
-.la-reasoning-body { max-height:240px; overflow:auto; padding:10px 12px; border-left:2px solid var(--lumiverse-border); font-size:12px; line-height:1.65; white-space:pre-wrap; }
+.la-reasoning-body { max-height:240px; overflow:auto; padding:10px 12px; border-left:2px solid var(--lumiverse-border); font-size:12px; line-height:1.65; white-space:normal; overflow-wrap:anywhere; }
 .la-run-notice { border-left:3px solid var(--lumiverse-primary); border-radius:0 8px 8px 0; padding:10px 12px; margin:12px 0; background:var(--la-conversation-soft); font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
 .la-run-notice.is-error { border-color:var(--lumiverse-danger,var(--lumiverse-primary)); }
 .la-run-notice summary { cursor:pointer; font-weight:550; }

@@ -1,5 +1,6 @@
 import type { AgentEvent, AssistantBlock, ChatAssistantMessage, ChatMessage, EditLogEntry, ScopeRef } from "../types";
 import { characterScope, scopeKeyString } from "../types";
+import { reclassifyTextAsReasoning } from "../state/assistant-blocks";
 import type { AssistantHandle } from "./chat-thread";
 import type { DiffModalHandle } from "./diff-modal";
 
@@ -80,6 +81,17 @@ export function handleAgentEvent(ev: AgentEvent, ctx: AgentEventCtx): void {
       const last = a.blocks[a.blocks.length - 1];
       if (last && last.type === "reasoning" && a.blocks.length > turnStartBlocks) last.content = (last.content + ev.token).slice(-24000);
       else a.blocks.push({ type: "reasoning", content: ev.token });
+      return;
+    }
+    case "llm_reclassified": {
+      ctx.rebindCurrentAssistantMessage();
+      const a = ctx.state.currentAssistantMessage;
+      if (!a) return;
+      const boundary = turnStartBlocks;
+      a.blocks = reclassifyTextAsReasoning(a.blocks, boundary);
+      ctx.rebuildStreamingTurn();
+      // The rebuild guesses the boundary from trailing prose, which can reach into an earlier turn.
+      turnStartBlocks = boundary;
       return;
     }
     case "tool_started":

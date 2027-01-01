@@ -571,6 +571,8 @@ export async function* runAgent(input: RunAgentInput): AsyncGenerator<AgentEvent
         } else if (ev.type === "reasoning") {
           streamedReasoningChars += ev.token.length;
           yield { type: "llm_reasoning", token: ev.token };
+        } else if (ev.type === "reclassify") {
+          yield { type: "llm_reclassified" };
         } else {
           sawDoneEvent = true;
           content = ev.response.content;

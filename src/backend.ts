@@ -54,6 +54,7 @@ import { coerceSamplerBag, samplersToWireWithRequired } from "./state/samplers";
 import { BUILTIN_PROMPT_BODY } from "./tasks/general";
 import { encodeAssistantTurn, encodeToolResults } from "./agent/protocol";
 import type { ToolCall, ToolResult } from "./types";
+import { reclassifyTextAsReasoning } from "./state/assistant-blocks";
 import {
   loadSession,
   isSessionDeleted,
@@ -721,6 +722,7 @@ async function handleGetSettings(userId: string): Promise<void> {
     debugLogging: settings.debugLogging,
     requireChangeApproval: settings.requireChangeApproval,
     reasoningEffort: settings.reasoningEffort,
+    reasoningDisplay: settings.reasoningDisplay,
     askMaxQuestions: settings.askMaxQuestions,
     askMaxOptions: settings.askMaxOptions,
     askHeaderMaxChars: settings.askHeaderMaxChars,
@@ -842,6 +844,7 @@ async function handleUpdateSettings(msg: Extract<FrontendToBackend, { type: "upd
     debugLogging: msg.debugLogging ?? false,
     requireChangeApproval: msg.requireChangeApproval ?? prior.requireChangeApproval,
     reasoningEffort: msg.reasoningEffort ?? prior.reasoningEffort,
+    reasoningDisplay: msg.reasoningDisplay ?? prior.reasoningDisplay,
     autoCompaction: msg.autoCompaction ?? prior.autoCompaction,
     autoRetries: coerceAutoRetries(msg.autoRetries ?? prior.autoRetries),
     askMaxQuestions: msg.askMaxQuestions ?? prior.askMaxQuestions,
@@ -1258,6 +1261,10 @@ async function compactSession(sessionId: string, userId: string, trigger: "auto"
         case "llm_reasoning":
           if (!currentReasoning) { currentReasoning = { type: "reasoning", content: ev.token }; assistant.blocks.push(currentReasoning); }
           else currentReasoning.content += ev.token;
+          break;
+        case "llm_reclassified":
+          assistant.blocks = reclassifyTextAsReasoning(assistant.blocks, turnStartBlocks);
+          currentText = null; currentReasoning = null;
           break;
         case "tool_started": {
           currentText = null; currentReasoning = null;
@@ -2933,6 +2940,10 @@ async function handleSendMessageInternal(s: PersistedSession, userId: string, co
         case "llm_reasoning":
           if (!currentReasoningBlock) { currentReasoningBlock = { type: "reasoning", content: ev.token }; assistant.blocks.push(currentReasoningBlock); }
           else currentReasoningBlock.content += ev.token;
+          break;
+        case "llm_reclassified":
+          assistant.blocks = reclassifyTextAsReasoning(assistant.blocks, turnStartBlocks);
+          currentTextBlock = null; currentReasoningBlock = null;
           break;
         case "tool_started":
           currentTextBlock = null; currentReasoningBlock = null;

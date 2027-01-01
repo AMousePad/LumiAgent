@@ -832,7 +832,7 @@ ${LOADERS_CSS}
   cursor: pointer; user-select: none;
   display: flex; align-items: center; gap: 4px;
 }
-.la-reasoning-body { display: none; margin-top: 6px; white-space: pre-wrap; font-style: normal; }
+.la-reasoning-body { display: none; margin-top: 6px; font-style: normal; }
 .la-reasoning.is-open .la-reasoning-body { display: block; }
 
 /* Tool call card */

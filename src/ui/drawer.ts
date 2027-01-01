@@ -111,7 +111,7 @@ interface UiState {
   scopeLedgers: Map<string, readonly EditLogEntry[]>;
   chatsForCharacter: ChatSummary[];
   pinnedChatId: string | null;
-  settings: { persona: string; systemPromptOverride: string | null; defaultPersona: string; defaultSystemPromptBody?: string; samplers?: Readonly<Record<string, number | null>>; jailbreak?: string; jailbreakPlacement?: "system_suffix" | "user_suffix" | "assistant_prefill"; workspaceCapBytes?: number | null; workspaceCapDefaultBytes?: number; workspaceFileCapBytes?: number; toolOutputCapTokens?: number | null; toolOutputCapDefaultTokens?: number; cacheMode?: "off" | "system_only" | "full"; parallelToolCalls?: boolean; autoCompaction?: boolean; autoRetries?: number; tpmLimit?: number | null; rpmLimit?: number | null; debugLogging?: boolean; requireChangeApproval?: boolean; reasoningEffort?: "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "max"; askMaxQuestions?: number; askMaxOptions?: number; askHeaderMaxChars?: number; askTimeoutMinutes?: number; spendCapTokens?: number | null; hooks?: readonly import("../agent/hooks").HookRule[] } | null;
+  settings: { persona: string; systemPromptOverride: string | null; defaultPersona: string; defaultSystemPromptBody?: string; samplers?: Readonly<Record<string, number | null>>; jailbreak?: string; jailbreakPlacement?: "system_suffix" | "user_suffix" | "assistant_prefill"; workspaceCapBytes?: number | null; workspaceCapDefaultBytes?: number; workspaceFileCapBytes?: number; toolOutputCapTokens?: number | null; toolOutputCapDefaultTokens?: number; cacheMode?: "off" | "system_only" | "full"; parallelToolCalls?: boolean; autoCompaction?: boolean; autoRetries?: number; tpmLimit?: number | null; rpmLimit?: number | null; debugLogging?: boolean; requireChangeApproval?: boolean; reasoningEffort?: "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "max"; reasoningDisplay?: "combined" | "steps"; askMaxQuestions?: number; askMaxOptions?: number; askHeaderMaxChars?: number; askTimeoutMinutes?: number; spendCapTokens?: number | null; hooks?: readonly import("../agent/hooks").HookRule[] } | null;
   pendingPinChatId: string | null;
   // Single-shot, reset after consume so a later list_chats won't re-pin after the user explicitly unpinned.
   autoPinNeeded: boolean;
@@ -820,6 +820,7 @@ export function mountDrawer(ctx: SpindleFrontendContext): () => void {
   };
 
   const refreshLists = () => {
+    if (!state.settings) sendBackend({ type: "get_settings" });
     sendBackend({ type: "list_characters" });
     sendBackend({ type: "list_connections" });
     sendBackend({ type: "list_sessions" });
@@ -1391,6 +1392,14 @@ export function mountDrawer(ctx: SpindleFrontendContext): () => void {
     estimateSize: (msg) => msg.role === "user" ? 80 : 280,
   });
 
+  // Redraws finished bubbles without touching the live turn's loading state.
+  const refreshRenderedMessages = (): void => {
+    if (!state.sessionId || state.messages.length === 0) return;
+    if (state.editingMessageId) virtualizer.clearExcept(state.editingMessageId);
+    else virtualizer.clear();
+    virtualizer.setCount();
+  };
+
   const rerenderThread = () => {
     state.loading = false;
     if (!state.sessionId || state.messages.length === 0) {
@@ -1463,6 +1472,7 @@ export function mountDrawer(ctx: SpindleFrontendContext): () => void {
 
   function makeThreadDeps() {
     return {
+      reasoningDisplay: state.settings?.reasoningDisplay ?? "combined",
       getMessageSource: (id: string) => messageReader.source(state.sessionId!, id),
       onRevertEdit: async (editId: string) => {
         // Use the edit's OWN scope, not state.characterId: an edit can be filed
@@ -2157,6 +2167,15 @@ export function mountDrawer(ctx: SpindleFrontendContext): () => void {
     wrap.appendChild(reasoningRow);
     wrap.appendChild(el("div", "la-settings-hint", "Thinking budget for agent turns only. Inherit keeps the connection's own reasoning settings; Off disables thinking on models that allow it."));
 
+    const thinkingStepsRow = el("div", "la-settings-row");
+    thinkingStepsRow.append(el("label", "la-settings-row-label", "Show thinking per step"));
+    const thinkingStepsInput = document.createElement("input");
+    thinkingStepsInput.type = "checkbox";
+    thinkingStepsInput.className = "la-checkbox";
+    thinkingStepsRow.appendChild(thinkingStepsInput);
+    wrap.appendChild(thinkingStepsRow);
+    wrap.appendChild(el("div", "la-settings-hint", "Shows each thinking block where it happened in the reply. Off groups all thinking into one Reasoning panel."));
+
     const retriesRow = el("div", "la-settings-row");
     retriesRow.append(el("label", "la-settings-row-label", "Automatic retries"));
     const retriesInput = document.createElement("input");
@@ -2349,6 +2368,7 @@ export function mountDrawer(ctx: SpindleFrontendContext): () => void {
       toolCapInput.value = s.toolOutputCapTokens ? String(s.toolOutputCapTokens) : "";
       cacheModeSelect.value = s.cacheMode ?? "full";
       reasoningSelect.value = s.reasoningEffort ?? "inherit";
+      thinkingStepsInput.checked = s.reasoningDisplay === "steps";
       parallelToolsInput.checked = s.parallelToolCalls ?? true;
       autoCompactionInput.checked = s.autoCompaction ?? true;
       debugLogInput.checked = s.debugLogging ?? false;
@@ -2495,6 +2515,7 @@ export function mountDrawer(ctx: SpindleFrontendContext): () => void {
         parallelToolCalls: parallelToolsInput.checked,
         autoCompaction: autoCompactionInput.checked,
         reasoningEffort: reasoningSelect.value as "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "max",
+        reasoningDisplay: thinkingStepsInput.checked ? "steps" as const : "combined" as const,
         tpmLimit: parsePosInt(tpmInput.value),
         rpmLimit: parsePosInt(rpmInput.value),
         autoRetries: coerceAutoRetries(retriesInput.value.trim() ? Number(retriesInput.value) : undefined),
@@ -2553,7 +2574,7 @@ export function mountDrawer(ctx: SpindleFrontendContext): () => void {
     for (const inp of [personaArea, promptArea, jbArea, wsCapInput, toolCapInput, tpmInput, rpmInput, retriesInput]) {
       inp.addEventListener("blur", () => commit());
     }
-    for (const inp of [jbPlacement, cacheModeSelect, parallelToolsInput, autoCompactionInput, debugLogInput, changeApprovalInput, reasoningSelect]) {
+    for (const inp of [jbPlacement, cacheModeSelect, parallelToolsInput, autoCompactionInput, debugLogInput, changeApprovalInput, reasoningSelect, thinkingStepsInput]) {
       inp.addEventListener("change", () => commit());
     }
 
@@ -3259,6 +3280,7 @@ export function mountDrawer(ctx: SpindleFrontendContext): () => void {
   // decision of whether `id` is backend-provided (turn_started) or local
   // (token/reasoning/tool fired before turn_started arrived).
   const makeStreamingHandle = (id: string): AssistantHandle => createStreamingAssistant({
+    reasoningDisplay: state.settings?.reasoningDisplay ?? "combined",
     onRevertEdit: async (editId: string) => {
       // Use the edit's own scope (see makeThreadDeps.onRevertEdit).
       const scope = state.edits.find((e) => e.id === editId)?.scope ?? activeScope();
@@ -3895,7 +3917,8 @@ export function mountDrawer(ctx: SpindleFrontendContext): () => void {
         settingsSaveListeners.delete(msg.requestId); listener?.(msg.error);
         break;
       }
-      case "settings_pushed":
+      case "settings_pushed": {
+        const priorReasoningDisplay = state.settings?.reasoningDisplay ?? "combined";
         state.settings = {
           persona: msg.persona,
           systemPromptOverride: msg.systemPromptOverride,
@@ -3918,6 +3941,7 @@ export function mountDrawer(ctx: SpindleFrontendContext): () => void {
           debugLogging: msg.debugLogging,
           requireChangeApproval: msg.requireChangeApproval,
           ...(msg.reasoningEffort !== undefined ? { reasoningEffort: msg.reasoningEffort } : {}),
+          ...(msg.reasoningDisplay !== undefined ? { reasoningDisplay: msg.reasoningDisplay } : {}),
           ...(msg.askMaxQuestions !== undefined ? { askMaxQuestions: msg.askMaxQuestions } : {}),
           ...(msg.askMaxOptions !== undefined ? { askMaxOptions: msg.askMaxOptions } : {}),
           ...(msg.askHeaderMaxChars !== undefined ? { askHeaderMaxChars: msg.askHeaderMaxChars } : {}),
@@ -3926,8 +3950,10 @@ export function mountDrawer(ctx: SpindleFrontendContext): () => void {
           ...(msg.hooks !== undefined ? { hooks: msg.hooks } : {}),
         };
         for (const h of settingsListeners.handlers) h();
+        if ((state.settings.reasoningDisplay ?? "combined") !== priorReasoningDisplay) refreshRenderedMessages();
         updateCompactButton();
         break;
+      }
       case "session_mode_set":
         if (msg.sessionId !== state.sessionId) break;
         state.sessionMode = msg.mode;

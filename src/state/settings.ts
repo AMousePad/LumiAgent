@@ -60,6 +60,8 @@ export interface AgentSettings {
   // global reasoning settings; "off" disables thinking; the rest map to the
   // host's per-request override.
   readonly reasoningEffort: "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "max";
+  // "steps" shows each thinking block where it happened instead of in one panel.
+  readonly reasoningDisplay: "combined" | "steps";
   // ask_user_question shape caps. Baked into the tool schema per send.
   readonly askMaxQuestions: number;
   readonly askMaxOptions: number;
@@ -139,6 +141,7 @@ export function defaultSettings(): AgentSettings {
     debugLogging: false,
     requireChangeApproval: false,
     reasoningEffort: "inherit",
+    reasoningDisplay: "combined",
     askMaxQuestions: ASK_LIMITS.maxQuestions.default,
     askMaxOptions: ASK_LIMITS.maxOptions.default,
     askHeaderMaxChars: ASK_LIMITS.headerMaxChars.default,
@@ -196,6 +199,7 @@ export async function loadSettings(spindle: SpindleAPI, userId: string): Promise
     debugLogging: s["debugLogging"] === true,
     requireChangeApproval: s["requireChangeApproval"] === true,
     reasoningEffort: coerceReasoningEffort(s["reasoningEffort"]),
+    reasoningDisplay: s["reasoningDisplay"] === "steps" ? "steps" : "combined",
     askMaxQuestions: coerceRange(s["askMaxQuestions"], ASK_LIMITS.maxQuestions),
     askMaxOptions: coerceRange(s["askMaxOptions"], ASK_LIMITS.maxOptions),
     askHeaderMaxChars: coerceRange(s["askHeaderMaxChars"], ASK_LIMITS.headerMaxChars),

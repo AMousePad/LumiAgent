@@ -605,6 +605,150 @@ function dlog(spindle2, msg) {
 }
 var debugEnabled = false;
 
+// src/agent/inline-reasoning.ts
+function partialCloserIndex(text) {
+  const at = text.lastIndexOf("<");
+  if (at === -1)
+    return text.length;
+  const tail = text.slice(at).toLowerCase();
+  return CLOSERS.some((tag) => tag.length > tail.length && tag.startsWith(tail)) ? at : text.length;
+}
+function insideFence(text) {
+  return (text.match(/^[ \t]*(?:```|~~~)/gm)?.length ?? 0) % 2 === 1;
+}
+
+class InlineReasoningParser {
+  phase = "lead";
+  pending = "";
+  visible = "";
+  extracted = "";
+  openBlock = "";
+  matched = false;
+  get content() {
+    return this.visible;
+  }
+  get reasoning() {
+    return this.extracted;
+  }
+  get sawTags() {
+    return this.matched;
+  }
+  push(token) {
+    this.pending += token;
+    return this.drain(false);
+  }
+  finish(recoverUnclosed) {
+    const out = this.drain(true);
+    if (recoverUnclosed && this.phase === "reasoning" && !this.visible.trim() && this.openBlock.trim()) {
+      const answer = this.openBlock;
+      this.extracted = this.extracted.slice(0, this.extracted.length - answer.length);
+      this.emitToken(out, answer);
+    }
+    return out;
+  }
+  emitToken(out, token) {
+    if (!token)
+      return;
+    this.visible += token;
+    out.push({ type: "token", token });
+  }
+  emitReasoning(out, token) {
+    if (!token)
+      return;
+    this.extracted += token;
+    this.openBlock += token;
+    out.push({ type: "reasoning", token });
+  }
+  drain(final) {
+    const out = [];
+    for (;; ) {
+      if (this.phase === "lead") {
+        const open = OPEN_RX.exec(this.pending);
+        if (open) {
+          this.pending = this.pending.slice(open[0].length);
+          this.phase = "reasoning";
+          this.openBlock = "";
+          this.matched = true;
+          continue;
+        }
+        const emptyBlock = LEADING_CLOSE_RX.exec(this.pending);
+        if (emptyBlock) {
+          this.pending = this.pending.slice(emptyBlock[0].length);
+          this.matched = true;
+          continue;
+        }
+        const trimmed = this.pending.trimStart().toLowerCase();
+        if (!final && (trimmed === "" || [...OPENERS, ...CLOSERS].some((tag) => tag.startsWith(trimmed))))
+          return out;
+        if (this.matched)
+          this.pending = this.pending.trimStart();
+        this.phase = "content";
+        continue;
+      }
+      if (this.phase === "reasoning") {
+        const close = this.findCloser(CLOSE_RX, (at) => this.pending[at - 1] !== "`");
+        if (close) {
+          this.emitReasoning(out, this.pending.slice(0, close.start));
+          this.pending = this.pending.slice(close.end);
+          this.phase = "lead";
+          continue;
+        }
+        const safe = final ? this.pending.length : partialCloserIndex(this.pending);
+        this.emitReasoning(out, this.pending.slice(0, safe));
+        this.pending = this.pending.slice(safe);
+        return out;
+      }
+      if (this.matched) {
+        this.emitToken(out, this.pending);
+        this.pending = "";
+        return out;
+      }
+      const close = this.findCloser(ORPHAN_CLOSE_RX, (at, end) => {
+        const before = this.visible + this.pending.slice(0, at);
+        const lineEdge = /(?:^|\n)[ \t]*$/.test(before) || /^[ \t]*(?:\r?\n|$)/.test(this.pending.slice(end));
+        return lineEdge && !before.endsWith("`") && !insideFence(before);
+      });
+      if (close) {
+        if (!final && /^[ \t]*$/.test(this.pending.slice(close.end))) {
+          this.emitToken(out, this.pending.slice(0, close.start));
+          this.pending = this.pending.slice(close.start);
+          return out;
+        }
+        this.emitToken(out, this.pending.slice(0, close.start));
+        this.pending = this.pending.slice(close.end);
+        this.matched = true;
+        this.phase = "lead";
+        if (this.visible.trim())
+          out.push({ type: "reclassify" });
+        this.extracted += this.visible;
+        this.visible = "";
+        continue;
+      }
+      const safe = final ? this.pending.length : partialCloserIndex(this.pending);
+      this.emitToken(out, this.pending.slice(0, safe));
+      this.pending = this.pending.slice(safe);
+      return out;
+    }
+  }
+  findCloser(rx, accept) {
+    for (const match of this.pending.matchAll(rx)) {
+      const end = match.index + match[0].length;
+      if (accept(match.index, end))
+        return { start: match.index, end };
+    }
+    return null;
+  }
+}
+var OPEN_RX, LEADING_CLOSE_RX, CLOSE_RX, ORPHAN_CLOSE_RX, OPENERS, CLOSERS;
+var init_inline_reasoning = __esm(() => {
+  OPEN_RX = /^\s*<(?:think|thinking|thought|reasoning)>/i;
+  LEADING_CLOSE_RX = /^\s*<\/(?:think|thinking|thought|reasoning)>/i;
+  CLOSE_RX = /<\/(?:think|thinking|thought|reasoning)>/gi;
+  ORPHAN_CLOSE_RX = /<\/(?:think|thinking|thought)>/gi;
+  OPENERS = ["<think>", "<thinking>", "<thought>", "<reasoning>"];
+  CLOSERS = ["</think>", "</thinking>", "</thought>", "</reasoning>"];
+});
+
 // src/agent/llm.ts
 async function* runLlmStream(spindle2, input) {
   const req = {
@@ -629,6 +773,8 @@ async function* runLlmStream(spindle2, input) {
   let reasoningChars = 0;
   let sawDone = false;
   let lastChunkType = "<none>";
+  const inline = new InlineReasoningParser;
+  let nativeReasoning = "";
   for await (const raw of stream) {
     const chunk = raw;
     lastChunkType = chunk.type;
@@ -636,23 +782,29 @@ async function* runLlmStream(spindle2, input) {
       tokenChunks++;
       tokenChars += chunk.token.length;
       if (chunk.token.length > 0)
-        yield { type: "token", token: chunk.token };
+        yield* inline.push(chunk.token);
     } else if (chunk.type === "reasoning") {
       reasoningChunks++;
       reasoningChars += chunk.token.length;
+      nativeReasoning += chunk.token;
       if (chunk.token.length > 0)
         yield { type: "reasoning", token: chunk.token };
     } else if (chunk.type === "done") {
       sawDone = true;
       const toolNames = (chunk.tool_calls ?? []).map((t) => t.name).join(",") || "<none>";
       dlog(spindle2, `llm.stream done: finish_reason=${chunk.finish_reason} content_chars=${chunk.content.length} ` + `tool_calls=${chunk.tool_calls?.length ?? 0}[${toolNames}] ` + `reasoning_chars_terminal=${chunk.reasoning?.length ?? 0} ` + `reasoning_chars_streamed=${reasoningChars}(${reasoningChunks} chunks) ` + `token_chars_streamed=${tokenChars}(${tokenChunks} chunks) ` + `usage=${chunk.usage ? `p${chunk.usage.prompt_tokens}/c${chunk.usage.completion_tokens}/t${chunk.usage.total_tokens}` : "<none>"}`);
+      const trailing = inline.finish(!chunk.tool_calls?.length && !TRUNCATED_FINISH_REASONS.has(chunk.finish_reason));
+      yield* trailing;
+      const reasoning = inline.sawTags ? [chunk.reasoning ?? nativeReasoning, inline.reasoning].filter((part) => part.trim().length > 0).join(`
+`) || undefined : chunk.reasoning;
       const response = {
-        content: chunk.content,
+        content: inline.sawTags ? inline.content : chunk.content,
         finish_reason: chunk.finish_reason,
-        tool_calls: chunk.tool_calls ?? []
+        tool_calls: chunk.tool_calls ?? [],
+        ...reasoning !== undefined ? { reasoning } : {}
       };
-      if (chunk.reasoning !== undefined)
-        response.reasoning = chunk.reasoning;
+      if (inline.sawTags)
+        dlog(spindle2, `llm.stream inline reasoning separated: reasoning_chars=${inline.reasoning.length} content_chars=${inline.content.length}`);
       if (chunk.usage && (chunk.usage.prompt_tokens > 0 || chunk.usage.completion_tokens > 0)) {
         const total = chunk.usage.total_tokens > 0 ? chunk.usage.total_tokens : chunk.usage.prompt_tokens + chunk.usage.completion_tokens;
         response.usage = {
@@ -668,7 +820,11 @@ async function* runLlmStream(spindle2, input) {
     spindle2.log.warn(`llm.stream ENDED WITHOUT done chunk: last_chunk_type=${lastChunkType} ` + `reasoning_chars_streamed=${reasoningChars}(${reasoningChunks} chunks) ` + `token_chars_streamed=${tokenChars}(${tokenChunks} chunks). ` + `The loop will see empty content + no tool_calls + finish_reason="" and fail the turn.`);
   }
 }
-var init_llm = () => {};
+var TRUNCATED_FINISH_REASONS;
+var init_llm = __esm(() => {
+  init_inline_reasoning();
+  TRUNCATED_FINISH_REASONS = new Set(["max_tokens", "length", "content_filter", "safety"]);
+});
 
 // src/agent/cache-control.ts
 function systemMessageWithCache(text, mode) {
@@ -3301,6 +3457,7 @@ function defaultSettings() {
     debugLogging: false,
     requireChangeApproval: false,
     reasoningEffort: "inherit",
+    reasoningDisplay: "combined",
     askMaxQuestions: ASK_LIMITS.maxQuestions.default,
     askMaxOptions: ASK_LIMITS.maxOptions.default,
     askHeaderMaxChars: ASK_LIMITS.headerMaxChars.default,
@@ -3352,6 +3509,7 @@ async function loadSettings(spindle2, userId) {
     debugLogging: s["debugLogging"] === true,
     requireChangeApproval: s["requireChangeApproval"] === true,
     reasoningEffort: coerceReasoningEffort(s["reasoningEffort"]),
+    reasoningDisplay: s["reasoningDisplay"] === "steps" ? "steps" : "combined",
     askMaxQuestions: coerceRange(s["askMaxQuestions"], ASK_LIMITS.maxQuestions),
     askMaxOptions: coerceRange(s["askMaxOptions"], ASK_LIMITS.maxOptions),
     askHeaderMaxChars: coerceRange(s["askHeaderMaxChars"], ASK_LIMITS.headerMaxChars),
@@ -3406,7 +3564,7 @@ var init_settings = __esm(() => {
 });
 
 // src/generated/lumiverse-docs.ts
-var LUMIVERSE_DOCS_VERSION = "ae558bfc6af5d695", LUMIVERSE_DOCS;
+var LUMIVERSE_DOCS_VERSION = "209a4b76ad64c39b", LUMIVERSE_DOCS;
 var init_lumiverse_docs = __esm(() => {
   LUMIVERSE_DOCS = {
     "characters/alternate-fields.md": `---\r
@@ -3653,6 +3811,8 @@ expressions.zip\r
 \r
 The filenames (minus the extension) become the expression labels.\r
 \r
+A ZIP can be up to 2 GiB. The ZIP's central directory, which lists the files, can be up to 2 MiB. PNG, JPEG, GIF, and WebP images can be up to 50 MiB each and 2 GiB combined after extraction. These limits also apply when importing into an expression group.\r
+\r
 ### Map from Gallery\r
 \r
 If your expression images are already uploaded to Lumiverse's image system:\r
@@ -3718,6 +3878,8 @@ On a multi-character card, the Decision model identifies who is visible at the e
 \r
 Decision selection reads expression labels and captions from the character\u2019s Gallery. Use descriptive labels or captions such as \u201Cred apron, leaning forward, laughing\u201D to distinguish similar sprites or numbered filenames. Large collections are narrowed before the final choice. Set **Decision input limit (tokens)** to the effective limit of your endpoint if it differs from the default of 16,384.\r
 \r
+If a pack\u2019s labels repeat an independent state alongside an emotion, such as \`character-clothed-joy\`, \`character-clothed-anger\`, \`character-nude-joy\`, and \`character-nude-anger\`, Decision selection chooses the state group first and then chooses within that group. Keep the prefix and state token consistent across the pack so the grouping is detected.\r
+\r
 ---\r
 \r
 ## Tips\r
@@ -3748,6 +3910,8 @@ The fastest way to populate your character library is by importing existing char
 | **PNG Card** | \`.png\` | An image file with character data embedded in metadata chunks |\r
 | **JSON Card** | \`.json\` | Raw character data (CCSv1, v2, or v3 format) |\r
 | **CHARX Bundle** | \`.charx\` | A ZIP archive containing the card JSON, avatar, expressions, and other assets |\r
+\r
+CHARX bundles can be up to 2 GiB, including JPEG cards with an embedded ZIP. The selected contents can also total up to 2 GiB after extraction, with limits of 50 MiB per image and 32 MiB per metadata entry.\r
 \r
 All three Character Card Specification versions (v1, v2, v3) are auto-detected and converted.\r
 \r
@@ -4731,6 +4895,8 @@ Passage-wide facts now attach only to approved entities explicitly named in each
 | **Stats** | Total/vectorized chunks, entities, relationships, consolidations, salience. Click cards to inspect records. Also contains the per-chat Cortex toggle. |\r
 | **Links** | Attach vaults/interlinks and manage the Vault Library |\r
 \r
+Open **Memory \u2192 Stats \u2192 Relations** to explore the relationship map. Node rings and icon shapes identify entity types. The icon color shows positive, neutral, negative, or mixed sentiment. The overview uses each entity\u2019s visible relationships. When you select a node, each neighboring icon reflects the records connecting the two entities. Select a connected entity to keep exploring, or search by name or alias to jump to another group. Drag to pan, use the zoom controls or pinch on a touch screen, and select **Overview** to return to the full map. Use **List** to edit or remove relationship records.\r
+\r
 Cortex preserves complete character and persona names, including names such as \u201CStill in Love,\u201D lowercase particles, accents and apostrophes. It removes explicit card decorations and separate metadata segments such as \`LIVE:\`, \`| Modern AU\` or a subtitle introduced by a spaced hyphen. The stored author label identifies the same participant across extraction, review, relationship endpoints and fact attribution; it is not a second entity. Rebuild an affected chat after updating to replace automatically generated records with shortened names or attached card subtitles.\r
 \r
 Stored records are not this generation's retrieved context. Seeing entities here does not mean every entity will appear in \`{{entities}}\`.\r
@@ -5584,7 +5750,7 @@ The built-in providers are listed below. Enabled [Spindle extensions](../extensi
 - **API key:** Required \u2014 your OpenRouter API key.\r
 - **Default URL:** \`https://openrouter.ai/api/v1\`.\r
 - **Models:** Fetched live using OpenRouter's speech-output filter.\r
-- **Voices:** Model-specific; choose a listed voice or enter the model's voice ID.\r
+- **Voices:** Fetched live for the selected model. Some models, such as Fish Audio, publish no list on OpenRouter; enter a voice ID from the provider's own catalog for those.\r
 - **Speech style:** Gemini 3.8 Flash and Flash Lite TTS default to casual, relaxed conversation with natural pacing and understated expression. Edit **Speech style** to adjust delivery, or clear it to use the voice's usual delivery. OpenRouter receives this separately from the transcript as \`instructions\`.\r
 - **Output formats:** Gemini models automatically request PCM, even when MP3 is configured. Lumiverse wraps the PCM as WAV for browser playback. Other models default to MP3 and also support PCM.\r
 - **Streaming:** Supported. PCM responses are buffered and receive one WAV header before playback.\r
@@ -5613,7 +5779,7 @@ The built-in providers are listed below. Enabled [Spindle extensions](../extensi
 \r
 - **API key:** Required \u2014 plain API key, same as the Gemini text connection.\r
 - **Default URL:** \`https://generativelanguage.googleapis.com\`.\r
-- **Voices:** 30 mapped prebuilt voices (e.g. Kore, Charon, Puck, Zephyr, Fenrir, Leda), each with gender labels.\r
+- **Voices:** For Gemini 3.8 TTS, the custom voices in your key's Google project, made with Voice design or Voice replication, are fetched live and listed first. The 30 mapped prebuilt voices (e.g. Kore, Charon, Puck, Zephyr, Fenrir, Leda) follow, each with gender labels.\r
 - **Models:** Fetched live and filtered to TTS/speech models, with a static fallback including Gemini 3.8 Flash, Gemini 3.8 Flash Lite, Gemini 3.1 Flash Preview, and Gemini 2.5 Pro Preview TTS when the API is unreachable.\r
 - **Speech style:** Gemini 3.8 models default to casual, relaxed conversation with natural pacing and understated expression. Edit **Speech style** to adjust delivery, or clear it to use the voice's usual delivery. The guidance is sent in \`speech_metadata.style\`, separately from the transcript and inline vocal cues. Earlier models do not receive this metadata.\r
 - **Parameters:** \`speech_style\` (Gemini 3.8 delivery guidance), \`language_code\` (optional BCP-47 code), and \`temperature\` (voice variation).\r
@@ -5623,9 +5789,10 @@ The built-in providers are listed below. Enabled [Spindle extensions](../extensi
 ### Google Vertex TTS\r
 \r
 - **Credentials:** Required \u2014 upload your Google Cloud service account key JSON file (or paste it), same as the Vertex text connection.\r
-- **Region:** Choose your Google Cloud region (e.g. \`us-central1\` or \`global\`), matching the Vertex text connection profile.\r
+- **Region:** New connections start on \`global\`, where Google serves Gemini 3.8 TTS. Pick a specific Google Cloud region (e.g. \`us-central1\`) only if the TTS model you use is available there. Use a supported regional endpoint when you need control over where Google processes requests. The global endpoint has no data residency guarantees.\r
 - **Voices:** Same 30 mapped prebuilt voices as AI Studio TTS.\r
 - **Models:** Same live-filtered TTS list with static fallback.\r
+- **Custom voices:** Choose the \`global\` region to browse and use your project\u2019s custom voices with Gemini 3.8 TTS. Regional connections offer the prebuilt voices.\r
 - **Parameters:** Same as AI Studio TTS.\r
 - **Output format:** WAV.\r
 - **Streaming:** Supported.\r
@@ -5657,14 +5824,15 @@ The built-in providers are listed below. Enabled [Spindle extensions](../extensi
 \r
 - **API key:** Required \u2014 your Fish Audio API key (\`Bearer\` token).\r
 - **Default URL:** \`https://api.fish.audio\`.\r
-- **Models:** Static list including \`s2.1-pro\` (Recommended), \`s2.1-pro-free\` (Zero-cost tier), \`s2-pro\`, \`s1\`, and \`drama-3-preview\`.\r
+- **Models:** Static list including \`s3-pro\` (Recommended), \`s3-pro-free\` (Zero-cost tier), \`s2.1-pro\`, \`s2.1-pro-free\`, \`s2-pro\`, \`s1\`, and \`drama-3-preview\`. Fish Audio offers S3 Pro Free for testing, prototyping, and development under its fair-use limits.\r
 - **Voices:** Fetched dynamically from your account's created voice models (\`GET /model?self=true\`), falling back to public library models. You can also paste any voice ID directly into the voice field as a reference voice.\r
+- **Gender labels:** Read from the \`female\`, \`male\`, or \`neutral\` tag a voice has on Fish Audio. A voice without one, or with tags that disagree, shows no label.\r
 - **Settings:** The connection form groups voice and delivery, sampling, audio output, advanced generation, and pronunciation settings. It uses sliders, inputs, selects, and toggles; untouched settings use Fish's defaults.\r
-- **Delivery:** Optional plain-language voice direction for S2/Drama, speed (0.5 \u2013 2.0\xD7), volume in dB, and S2 loudness normalization. A saved Fish connection speed takes precedence over the global speed; a character/narrator speed override takes precedence over both.\r
-- **Sampling and generation:** Temperature, top-p, repetition penalty, chunk lengths, maximum audio tokens, previous-chunk context, early stopping, text normalization, and optional quality guard.\r
+- **Delivery:** Optional plain-language voice direction for S3 Pro/S2/Drama, speed (0.5 \u2013 2.0\xD7), volume in dB, and S2 loudness normalization. Fish's free models only play at the default speed and volume, so both are left out for them. A saved Fish connection speed takes precedence over the global speed; a character/narrator speed override takes precedence over both.\r
+- **Sampling and generation:** Temperature, top-p, repetition penalty, chunk lengths, maximum audio tokens, previous-chunk context, early stopping, text normalization, and optional quality guard. S3 Pro sets its own sampling, so temperature, top-p, and repetition penalty are unavailable in Lumiverse for S3 Pro and S3 Pro Free.\r
 - **Output:** MP3, WAV, and Opus for app playback, with format-specific sample rates and bitrates. Raw PCM remains available through the API for external playback. Latency can be normal, balanced, or low; Fish audio is buffered before playback in the app.\r
 - **Pronunciation:** Supply a published Fish dictionary ID and its explicit version ID to apply recurring name/term pronunciations.\r
-- **Inline directions:** S2/Drama square-bracket directions stay with the following spoken text. Drama also preserves paired delivery tags such as \`<whisper>\u2026</whisper>\` and experimental language tags through speech/narration parsing. Other voices retain the enclosed words while removing unsupported wrappers.\r
+- **Inline directions:** S3 Pro/S2/Drama square-bracket directions stay with the following spoken text. S3 Pro and Drama also preserve paired delivery tags such as \`<whisper>\u2026</whisper>\` through speech/narration parsing, and Drama its experimental language tags. Other voices retain the enclosed words while removing unsupported wrappers.\r
 - **Streaming:** Supported.\r
 \r
 ---\r
@@ -5717,6 +5885,12 @@ Under **Settings \u2192 Voice & Speech \u2192 Text-to-Speech**, add the tag name
 \r
 Tag wrappers are removed before the usual Speech Detection rules are applied. Unlisted custom blocks, including blocks with modifiers, are skipped as metadata. Nested metadata is still skipped unless its own tag is listed. **Copy all** saves the list to the clipboard so you can paste it back later.\r
 \r
+### Ignored tags\r
+\r
+Add tag names under **Ignored tags** to keep whole blocks out of TTS, contents included. This is useful for trackers and status blocks that presets write in square brackets. Each name matches \`[[name]]\u2026[[/name]]\`, \`[name]\u2026[/name]\` and \`<name>\u2026</name>\`, plus every modifier, so \`state\` also covers \`[[state:world]]\`. Nested blocks go with their parent, so adding \`internal_states\` drops an entire \`[[internal_states]]\` tracker. If a reply cuts off before the closing tag, everything after the opening tag is skipped. An ignored name takes priority over spoken tags and built-in formatting tags. HTML comments such as \`<!-- GFX_START -->\` are always skipped.\r
+\r
+Long tag lists collapse after a few rows. Use **Show all** to see the whole list.\r
+\r
 ---\r
 \r
 ## Tips\r
@@ -5743,44 +5917,7 @@ Tag wrappers are removed before the usual Speech Detection rules are applied. Un
 | **ElevenLabs voices list is empty** | Your account has no voices visible \u2014 open the ElevenLabs dashboard, ensure at least one voice is enabled, then click the refresh button on the Voice field. |\r
 | **OpenAI \`instructions\` field is ignored** | Only \`gpt-4o-mini-tts\` honors style instructions. Switch models or remove the field. |\r
 `,
-    "connections/decisions.md": `# Decision models\r
-\r
-Decision models answer structured questions about text or JSON: choose an option, score against an ordered rubric, or estimate the probability of yes. Spindle extensions can use these answers for routing, scene changes, and other features.\r
-\r
-## Add a connection\r
-\r
-1. Open **Connections \u2192 Decision Models**.\r
-2. Select **New Connection** and give it a name.\r
-3. Choose **OpenRouter**, **NanoGPT**, **TypeSafe**, or **Inception**. You can enter that provider's API key or use **Sign in with OpenRouter** / **Sign in with NanoGPT** with the provider's default API URL.\r
-4. Select a model from the model picker or enter its exact ID. OpenRouter suggests \`~typesafe/jev-latest\`; NanoGPT suggests \`typesafe/jev-latest\`; TypeSafe suggests \`jev-latest\`; Inception suggests \`mercury-decide\`.\r
-5. Enable **Set as default** if extensions should use this connection when they do not select one explicitly, then save or sign in. Sign-in creates the connection after you authorize it and stores the key securely. Cancelling before authorization creates no connection.\r
-\r
-To replace a key on an existing OpenRouter or NanoGPT connection, edit it and use **Sign in**. Save any provider or API URL changes first. After signing in, save any other edits you made to the connection.\r
-\r
-The API URL can remain blank for the provider's default. A custom URL should be a versioned base URL, such as \`https://proxy.example/v1\`. Changing the provider or endpoint clears the previous credential unless you enter a replacement key. **Remove saved API key** clears a stored key explicitly.\r
-\r
-Saved model IDs remain available even when the provider's model picker no longer lists them. You can duplicate, reorder, edit, or delete connections independently of your chat model connections.\r
-\r
-Inception uses its native \`/v1/decisions\` endpoint with your Inception API key. Its model picker lists catalog entries that declare \`decisions\` endpoint support, excluding Mercury chat models. Lumiverse supports Choice, Score and Noul questions; the image-assets and Box API remains specific to TypeSafe.\r
-\r
-## Check the connection\r
-\r
-**Test connection** checks access to the provider's model catalog and does not run a decision. NanoGPT returns its public catalog even for an invalid key, so use **Run sample decision** to verify that credential.\r
-\r
-**Run sample decision (uses provider credits)** sends a small evaluation to the saved model. This checks that the selected model accepts the Decision protocol. Models that require another protocol, including Together's Tev1, are excluded from the picker.\r
-\r
-## Memory Cortex candidate review\r
-\r
-Candidate review is optional and off by default. Enable **Memory Cortex \u2192 Candidate review \u2192 Review memory candidates**, choose **Decision model**, and select your Decision connection to use it.\r
-\r
-Set **Reviewer input limit (tokens)** to the effective limit of your deployed server, including any separate question-token limit. It defaults to 16,384. Cortex reserves headroom for tokenizer differences and splits candidates into smaller batches; if the server still reports a context overflow, Cortex retries smaller groups. Each group retains the complete passage and its candidates' evidence and canonical targets. If one candidate cannot fit, the chunk remains pending with guidance to reduce the memory chunk size or increase the server's context window and reviewer input limit.\r
-\r
-Jev-compatible endpoints can enforce different context limits from the hosted model or the model catalog. Check the actual endpoint rather than assuming that quantization, a model name, or an advertised context window determines every request limit.\r
-\r
-## Use from extensions\r
-\r
-Grant an extension its **Decisions** permission in the Extensions panel when you want it to inspect or use these connections. Extensions receive the results without receiving your API key. This release supports text and JSON input. Each extension determines how probabilities and confidence affect its behavior.\r
-`,
+    "connections/decisions.md": "# Decision models\r\n\r\nDecision models answer structured questions about text or JSON: choose an option, score against an ordered rubric, or estimate the probability of yes. Spindle extensions can use these answers for routing, scene changes, and other features.\r\n\r\n## Add a connection\r\n\r\n1. Open **Connections \u2192 Decision Models**.\r\n2. Select **New Connection** and give it a name.\r\n3. Choose **OpenRouter**, **NanoGPT**, **TypeSafe**, **Inception**, **NVIDIA NIM**, **Google Gemini**, or **OpenAI**. You can enter that provider's API key or use **Sign in with OpenRouter** / **Sign in with NanoGPT** with the provider's default API URL.\r\n4. Select a model from the model picker or enter its exact ID. OpenRouter suggests `~typesafe/jev-latest`, NanoGPT suggests `typesafe/jev-latest`, TypeSafe suggests `jev-latest`, Inception suggests `mercury-decide`, and NVIDIA NIM suggests `nvidia/nemotron-3.5-decision-8b`. See the Gemini and OpenAI defaults below.\r\n5. Enable **Set as default** if extensions should use this connection when they do not select one explicitly, then save or sign in. Sign-in creates the connection after you authorize it and stores the key securely. Cancelling before authorization creates no connection.\r\n\r\nTo replace a key on an existing OpenRouter or NanoGPT connection, edit it and use **Sign in**. Save any provider or API URL changes first. After signing in, save any other edits you made to the connection.\r\n\r\nThe API URL can remain blank for the provider's default. A custom URL should be a versioned base URL, such as `https://proxy.example/v1`. Changing the provider or endpoint clears the previous credential unless you enter a replacement key. **Remove saved API key** clears a stored key explicitly.\r\n\r\nSaved model IDs remain available even when the provider's model picker no longer lists them. You can duplicate, reorder, edit, or delete connections independently of your chat model connections.\r\n\r\nInception uses its native `/v1/decisions` endpoint with your Inception API key. Its model picker lists catalog entries that declare `decisions` endpoint support, excluding Mercury chat models. Lumiverse supports Choice, Score and Noul questions; the image-assets and Box API remains specific to TypeSafe.\r\n\r\nNVIDIA NIM uses `/v1/systemone` and lists models that advertise that endpoint. For the free Nemotron 3.5 Decision 8B developer preview, leave the API URL blank. NVIDIA applies rate limits and requires an API key with preview access. Generate a key on the [NVIDIA Build model page](https://build.nvidia.com/nvidia/nemotron-3.5-decision-8b).\r\n\r\n**Google Gemini** uses a Google AI Studio API key and the Gemini Decisions API. Lumiverse suggests `gemini-decision-2` and also supports `gemini-decision-1`. For a custom proxy that mirrors the Gemini endpoint, use a base URL such as `https://proxy.example/v1beta`. See the [Gemini Decisions API guide](https://aistudio.google.com/docs/decisions-api).\r\n\r\n**OpenAI** uses an OpenAI API key and suggests `gpt-6-luna` for its Decisions API. See the [OpenAI Decisions API guide](https://developers.openai.com/api/docs/guides/decisions).\r\n\r\n## Check the connection\r\n\r\n**Test connection** checks access to the provider's model catalog. For providers with public catalogs, including NanoGPT and NVIDIA NIM, use **Run sample decision** to verify that your API key can use the selected model.\r\n\r\n**Run sample decision (uses provider credits)** sends a small evaluation to the saved model. This checks that the selected model accepts the Decision protocol. Models that require another protocol, including Together's Tev1, are excluded from the picker.\r\n\r\n## Memory Cortex candidate review\r\n\r\nCandidate review is optional and off by default. Enable **Memory Cortex \u2192 Candidate review \u2192 Review memory candidates**, choose **Decision model**, and select your Decision connection to use it.\r\n\r\nSet **Reviewer input limit (tokens)** to the effective limit of your deployed server, including any separate question-token limit. It defaults to 16,384. Cortex reserves headroom for tokenizer differences and splits candidates into smaller batches; if the server still reports a context overflow, Cortex retries smaller groups. Each group retains the complete passage and its candidates' evidence and canonical targets. If one candidate cannot fit, the chunk remains pending with guidance to reduce the memory chunk size or increase the server's context window and reviewer input limit.\r\n\r\nJev-compatible endpoints can enforce different context limits from the hosted model or the model catalog. Check the actual endpoint rather than assuming that quantization, a model name, or an advertised context window determines every request limit.\r\n\r\n## Use from extensions\r\n\r\nGrant an extension its **Decisions** permission in the Extensions panel when you want it to inspect or use these connections. Extensions receive the results without receiving your API key. This release supports text and JSON input. Each extension determines how probabilities and confidence affect its behavior.\r\n",
     "connections/index.md": `---\r
 title: Connections\r
 ---\r
@@ -5987,7 +6124,7 @@ Vertex AI provides Gemini plus managed partner and open models from Model Garden
 1. Create a service account in your GCP project with the **Vertex AI User** role and download the JSON key.\r
 2. Create a connection with provider set to **Google Vertex AI**.\r
 3. Upload the **service account JSON** file.\r
-4. Pick a **Region** (e.g. \`us-central1\`, \`europe-west4\`) in the Vertex metadata section, or leave it on \`global\` for the global endpoint.\r
+4. Leave **Region** on \`global\`, where new connections start, or pick a specific one (e.g. \`us-central1\`, \`europe-west4\`) in the Vertex metadata section if the model you use is available there. Use a supported regional endpoint when you need control over where Google processes requests. The global endpoint has no data residency guarantees.\r
 5. Enable each partner/open model on its Model Garden model card and accept any required terms.\r
 6. Refresh the model field to populate managed models from the Model Garden publisher catalogs.\r
 \r
@@ -7956,6 +8093,8 @@ Newly installed extensions are **disabled by default**. After install, flip the 
 \r
 Each installed extension card has its own **Update** button that re-fetches and rebuilds from its source. The panel header also has an **Update All** action that walks through every git-sourced extension sequentially \u2014 disabled extensions are still updated but remain disabled afterward.\r
 \r
+Illarin extension deliveries require a local owner or administrator. An update must come from the Illarin server recorded at install time. Older Illarin installs without a recorded server stay available. Back up your extension data before reinstalling one from a trusted Illarin server to restore updates.\r
+\r
 ### Install Scope\r
 \r
 Extensions can be installed at two scopes:\r
@@ -7990,6 +8129,8 @@ Manual dragging is available when **All** is selected and search is empty. **Sho
 ## Permissions\r
 \r
 Every extension declares the permissions it needs in its manifest. Lumiverse splits them into two tiers:\r
+\r
+Turning off a permission records your decision across extension updates, restarts, and re-enables. Turn it back on under **Permissions** to restore it.\r
 \r
 ### Auto-Granted (non-privileged)\r
 \r
@@ -8340,7 +8481,7 @@ require a checkout, an installed Bun runtime or Rust.\r
 Feature-branch artifacts from the\r
 [Build Desktop workflow](https://github.com/prolix-oc/Lumiverse/actions/workflows/desktop-build.yml)\r
 can be checkout-only companions. Their existing-checkout path requires Bun\r
-1.4.5 or later, the checkout and its dependencies. Source builds also require\r
+1.5.0 or later, the checkout and its dependencies. Source builds also require\r
 Rust and the native build libraries in the [desktop README](https://github.com/prolix-oc/Lumiverse/blob/staging/desktop/README.md#source-build-prerequisites).\r
 \r
 Windows requires WebView2. Official Linux AppImages bundle GTK 3, WebKitGTK 4.1\r
@@ -8451,10 +8592,11 @@ are disabled while a remote instance is selected.\r
 ## Menu and updates\r
 \r
 - **Start Server / Stop Server** controls Desktop's local server.\r
-- **Browser** has separate controls to open, reload and close the integrated\r
-  browser. **Reload Integrated Browser** refreshes the current page and brings\r
-  its window forward. The menu also opens the system browser, changes the\r
-  connection and manages desktop authorization.\r
+- **Browser** opens or closes the integrated browser; the first control switches\r
+  between **Open Integrated Browser** and **Close Integrated Browser** to match\r
+  whether its window is open or minimized. **Reload Integrated Browser**\r
+  refreshes the current page and brings its window forward. The menu also opens\r
+  the system browser, changes the connection and manages desktop authorization.\r
 - **Serving Stats** reports the port, PID, uptime, branch and version when allowed.\r
 - **Serving Stats \u2192 Allow Remote Access** lets other devices connect directly\r
   to the built-in server. Changing it restarts a running server; a stopped\r
@@ -8659,7 +8801,7 @@ Lumiverse runs on your own machine. It needs **Bun** (a fast JavaScript runtime)
 \r
 ## Requirements\r
 \r
-- **Bun** v1.4.5 or later \u2014 [Install Bun](https://bun.sh) (the start scripts auto-install Bun if missing and auto-upgrade older versions to latest stable)\r
+- **Bun** v1.5.0 or later \u2014 [Install Bun](https://bun.sh) (the start scripts auto-install Bun if missing and auto-upgrade older versions to latest stable)\r
 - A modern web browser (Chrome, Firefox, Edge, Safari)\r
 - An API key from at least one AI provider (OpenAI, Anthropic, Google, etc.)\r
 \r
@@ -8723,7 +8865,7 @@ After the shell opens, continue with the normal startup command below.\r
     ./start.sh\r
     \`\`\`\r
 \r
-    The script auto-detects Termux and installs required packages (\`glibc-repo\`, \`glibc-runner\`, \`proot\`). It uses a three-tier execution strategy to find the best way to run Bun on your device, then validates the exact \`proot\`-wrapped path it will later use for \`bun install\`. If Bun is older than 1.4.5, startup uses the \`bun-termux\` manager to atomically update both the Bun runtime and its wrapper before continuing.\r
+    The script auto-detects Termux and installs required packages (\`glibc-repo\`, \`glibc-runner\`, \`proot\`). It uses a three-tier execution strategy to find the best way to run Bun on your device, then validates the exact \`proot\`-wrapped path it will later use for \`bun install\`. If Bun is older than 1.5.0, startup uses the \`bun-termux\` manager to atomically update both the Bun runtime and its wrapper before continuing.\r
 \r
     If \`grun bun --version\` works but the native Termux install path is still broken, \`start.sh\` now attempts a \`bun-termux\` rebuild before it lets first-run setup continue.\r
 \r
@@ -8779,7 +8921,7 @@ The start scripts accept flags to control behavior:\r
 \r
     | Flag | Description |\r
     |------|-------------|\r
-    | *(no flags)* | Start normally; auto-upgrade Bun to latest stable when below 1.4.5 |\r
+    | *(no flags)* | Start normally; auto-upgrade Bun to latest stable when below 1.5.0 |\r
     | \`-b\`, \`--build\` | Rebuild frontend before starting |\r
     | \`-a\`, \`--auto-open\` | Open Lumiverse in the default browser on startup |\r
     | \`--build-only\` | Rebuild frontend only, don't start |\r
@@ -8802,15 +8944,15 @@ The start scripts accept flags to control behavior:\r
     !!! note "Termux behavior"\r
         Bun's built-in \`bun upgrade\` command does not work on native Termux \u2014 it aborts with \`'bun upgrade' is unsupported on systems without ld\` because Termux uses Android's bionic libc, not glibc. On Termux:\r
 \r
-        * \`--upgrade-bun\` updates the Bun runtime through [\`bun-termux\`](https://github.com/Happ1ness-dev/bun-termux), which downloads binaries directly from the [official Bun releases](https://github.com/oven-sh/bun/releases). There is no separate Termux Bun release to wait for. If the installed Bun version actually changes, Lumiverse then rebuilds the wrapper at \`$HOME/.bun-termux\`; if Bun is already current, the working wrapper is left untouched. The upstream manager installs updates through atomic renames, so an already-running wrapper does not cause Android's \`Text file busy\` error. Startup stops if the update fails to reach Bun 1.4.5 or later.\r
-        * \`--upgrade-bun-canary\` is **not supported** by Lumiverse's native Termux path. The start script skips that upgrade, then enforces the same Bun 1.4.5 minimum using stable releases. If you specifically need canary, run Lumiverse inside a [proot-distro Linux](https://github.com/termux/proot-distro) environment, where standard \`bun upgrade --canary\` works normally.\r
+        * \`--upgrade-bun\` updates the Bun runtime through [\`bun-termux\`](https://github.com/Happ1ness-dev/bun-termux), which downloads binaries directly from the [official Bun releases](https://github.com/oven-sh/bun/releases). There is no separate Termux Bun release to wait for. If the installed Bun version actually changes, Lumiverse then rebuilds the wrapper at \`$HOME/.bun-termux\`; if Bun is already current, the working wrapper is left untouched. The upstream manager installs updates through atomic renames, so an already-running wrapper does not cause Android's \`Text file busy\` error. Startup stops if the update fails to reach Bun 1.5.0 or later.\r
+        * \`--upgrade-bun-canary\` is **not supported** by Lumiverse's native Termux path. The start script skips that upgrade, then enforces the same Bun 1.5.0 minimum using stable releases. If you specifically need canary, run Lumiverse inside a [proot-distro Linux](https://github.com/termux/proot-distro) environment, where standard \`bun upgrade --canary\` works normally.\r
         * If native Termux reports a broken install path, launcher validation attempts a wrapper rebuild automatically before failing the install path.\r
 \r
 === "Windows (\`start.ps1\`)"\r
 \r
     | Flag | Description |\r
     |------|-------------|\r
-    | \`-Mode all\` (default) | Start normally. Auto-upgrade Bun to the latest stable release when below 1.4.5. |\r
+    | \`-Mode all\` (default) | Start normally. Auto-upgrade Bun to the latest stable release when below 1.5.0. |\r
     | \`-Build\` or \`-b\` | Rebuild frontend before starting |\r
     | \`-Mode build-only\` | Rebuild frontend only |\r
     | \`-Mode backend-only\` | Start the backend without rebuilding the frontend. Serve the existing frontend build if available. |\r
@@ -9096,6 +9238,8 @@ The easiest way to update Lumiverse is from the **Operator Panel** in the runnin
 1. Open **Settings \u2192 Operator Panel**.\r
 2. Click **Check for Updates**. The panel reports how many commits behind you are and previews the latest commit message.\r
 3. If an update is available, click **Apply Update**. Lumiverse pulls the latest code, reinstalls dependencies, rebuilds the frontend, and restarts the server. Your browser reconnects automatically when the new build is ready.\r
+\r
+If the update needs a newer Bun on Windows, macOS, or Linux (including WSL), the runner prepares it before stopping the server. If Bun cannot be prepared, Operator shows the error and the current server keeps running.\r
 \r
 The runner that the start scripts launch is what carries out the update on your behalf. It needs to be attached for the Operator Panel buttons to work \u2014 the panel shows **Runner IPC: Connected** when it is. If the badge reads _Unavailable_ (e.g. you launched with \`--no-runner\` / \`-NoRunner\`, or restarted the backend outside the runner), use the command-line flow below instead.\r
 \r
@@ -14720,6 +14864,7 @@ The available providers include Lumiverse's built-ins and any embedding provider
 | **BananaBread** | Lumiverse's local embedding server. Defaults to \`http://localhost:8008/v1/embeddings\` and pulls its model list from \`/v1/models\`. |\r
 | **Nano-GPT** | Pay-per-token aggregator |\r
 | **NVIDIA NIM** | NVIDIA Build or a self-hosted NIM embedding endpoint. Supports Nemotron 3 and 3.5 Embed 1B; Lumiverse automatically sends passage/query input types. |\r
+| **Google AI Studio** | Gemini API with an AI Studio API key. Defaults to \`gemini-embedding-2\` and also supports \`gemini-embedding-001\`. |\r
 | **Spindle extension** | An enabled extension may contribute an embedding provider. Availability and model options depend on that extension. |\r
 \r
 ### 4. Configure the Connection\r
@@ -14736,6 +14881,8 @@ The available providers include Lumiverse's built-ins and any embedding provider
 For Mistral and Cohere, Lumiverse translates **Send Dimensions** to each native API's \`output_dimension\` field. Cohere requests are also split automatically when a batch exceeds its 96-text API limit.\r
 \r
 For NVIDIA Build, select **NVIDIA NIM** and use \`https://integrate.api.nvidia.com/v1/embeddings\` with the model ID \`nvidia/nemotron-3.5-embed-1b\` for Nemotron 3.5 Embed 1B. Lumiverse sends \`input_type: "passage"\` when testing or indexing content and \`input_type: "query"\` when searching. These roles are required by [NVIDIA's API](https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3_5-embed-1b-infer); no manual request fields are needed.\r
+\r
+For **Google AI Studio**, paste your Gemini API key and choose an embedding model. The endpoint is set automatically. Lumiverse formats indexed text and search queries for the selected model. See the [Gemini embeddings guide](https://aistudio.google.com/docs/embeddings).\r
 \r
 ### 5. Add Fallback Connections (Optional)\r
 \r
@@ -19196,7 +19343,7 @@ const state = await spindle.events.getLatestState(['player_score', 'current_scen
 `,
     "developer/backend-api/events.md": `# Events\r
 \r
-Subscribe to any Lumiverse lifecycle event. Returns an unsubscribe function.\r
+Subscribe to an extension-visible lifecycle event. Returns an unsubscribe function. Each payload is scoped to the receiving installation and account. Internal app events and other extensions' prompt responses are private to the host.\r
 \r
 \`\`\`ts\r
 // Subscribe\r
@@ -19228,6 +19375,8 @@ spindle.on('USER_LOGGED_OUT', ({ userId, sessionId }) => {\r
 This ends **one session**; other sessions for that account can remain active. It does not mean that the user account or persistent extension data should be deleted. Missing/repeated sign-outs, background expiry, and administrative revocation do not emit this event. Workers remain loaded and handlers do not delay logout. Older hosts do not emit it. For cleanup in the browser that is signing out (including locally detected session loss/account changes), use the [frontend event](../frontend-api/events.md#account-cleanup-user_logged_out).\r
 \r
 ### Chat Lifecycle\r
+\r
+Message and swipe events require \`chats\`. \`CHAT_CHANGED\` and \`CHAT_SWITCHED\` remain available for navigation and provide the chat ID only.\r
 \r
 | Event | Payload |\r
 |-------|---------|\r
@@ -19335,6 +19484,8 @@ No \`action\` discriminator is provided \u2014 if you need add/update/delete/nav
 \r
 ### Entities\r
 \r
+Character events require \`characters\`. Persona events require \`personas\`.\r
+\r
 | Event | Payload |\r
 |-------|---------|\r
 | \`CHARACTER_EDITED\` | \`{ id, character }\` |\r
@@ -19347,13 +19498,17 @@ No \`action\` discriminator is provided \u2014 if you need add/update/delete/nav
 \r
 | Event | Payload |\r
 |-------|---------|\r
-| \`SETTINGS_UPDATED\` | \`{ key, value }\` |\r
-| \`PRESET_CHANGED\` | \`{ presetId }\` |\r
+| \`SETTINGS_UPDATED\` | \`{ key: 'activeChatId', value: string \\| null }\` |\r
+| \`PRESET_CHANGED\` | \`{ id, preset }\` when a preset is created or updated |\r
 | \`CONNECTION_PROFILE_LOADED\` | \`{ connectionId }\` |\r
 | \`MAIN_API_CHANGED\` | \`{ provider }\` |\r
 | \`WORLD_INFO_ACTIVATED\` | \`{ entries }\` |\r
 \r
+Preset events require \`presets\`. Connection and main API events require \`generation\`. World info events require \`world_books\`.\r
+\r
 ### Images\r
+\r
+Image events require \`images\`.\r
 \r
 | Event | Payload |\r
 |-------|---------|\r
@@ -19371,11 +19526,15 @@ No \`action\` discriminator is provided \u2014 if you need add/update/delete/nav
 \r
 ### Expressions\r
 \r
+Expression events require \`characters\`.\r
+\r
 | Event | Payload |\r
 |-------|---------|\r
 | \`EXPRESSION_CHANGED\` | \`{ chatId, characterId, label, imageId }\` |\r
 \r
 ### Spindle Extensions\r
+\r
+Theme and chat style events require \`app_manipulation\`. Lifecycle errors and runtime statistics are delivered to their owning extension.\r
 \r
 | Event | Payload |\r
 |-------|---------|\r
@@ -21647,14 +21806,26 @@ With this opt-in, stored messages on characters whose extension namespace has \`
 \r
 Check \`spindle.host.capabilities['owned-preset-evaluation-v1'] >= 1\` before importing preset templates in a foreign macro dialect. Register a macro interceptor with \`handlesOwnedSources: true\` and save \`prompt_owner: true\` under \`preset.metadata[manifest.identifier]\`. The host rejects multiple owner claims. If the only owner is unavailable, the host rejects evaluation unless that namespace explicitly sets \`prompt_owner_fallback: 'host'\`.\r
 \r
-Preset blocks and supported preset prompt settings are sent to the owner using \`phase: 'prompt'\` and the source hints \`prompt_source:preset_block\` and \`prompt_source:preset_setting\`. Blocks can be dispatched even when empty or free of macros. Chat history and the dedicated World Info placement markers still use host assembly. Character system instructions, post-history instructions, and the author's note are available in the macro context for the owner to place explicitly. Prompt-target regex and configured message formatting can still affect the assembled request.\r
+Preset blocks and supported preset prompt settings are sent to the owner using \`phase: 'prompt'\` and the source hints \`prompt_source:preset_block\` and \`prompt_source:preset_setting\`. Blocks can be dispatched even when empty or free of macros. The host assembles history and World Info unless the owner opts into the level 2 features below. Character system instructions, post-history instructions, and the author's note are available in the macro context for the owner to place explicitly. Prompt-target regex and configured message formatting can still affect the assembled request.\r
+\r
+Level 2 of \`owned-preset-evaluation-v1\` adds owner-rendered history, scoped World Info placement and read-only previews. Extensions that depend on these features must check for a numeric value of at least 2 before converting an existing preset.\r
+\r
+Set \`prompts.promptBehavior.ownerHistory\` to \`"macros"\` to render marked turns or \`"all"\` for every visible turn. The host sends one \`prompt_source:preset_history\` call when it has turns or example dialogue to render. The template is the example dialogue and \`ctx.env.extra.presetHistoryTurns\` contains ordered objects with \`role\`, \`content\` and \`greeting\`. Full history includes an empty opening for a solo card with no greeting. Hidden drafts and compressed turns are excluded.\r
+\r
+Return \`{ text: "", history: { examples, turns } }\`. Each example contains a role, content and an optional name. Return exactly one result per input turn, with a role, content and an optional boolean \`nameAdded\`. A blank result omits the turn unless it contains attachments. The host keeps source identities on persisted turns only and preserves consecutive user roles.\r
+\r
+Set \`ownerMessageFrame\` to \`true\` with \`ownerHistory\` to resolve references before keyword selection. When a stored turn has macro syntax, the host first sends a read-only \`prompt_source:preset_history\` request with \`ctx.env.extra.presetHistoryFrame === true\`. It includes visible turns in order, excluding greetings. Return a turn for every input. The host uses only the content and keeps each original ID and role. The optional \`history.variables\` record contains string values scoped to the current request.\r
+\r
+The active owner's block reads, preview and final history pass share this frame. Keyword selection sees the processed text. The owner can apply formatting in the final pass. Neither stored messages nor saved variables change when preparing the frame.\r
+\r
+Set \`includeNewChatPromptInHistory\` to \`true\` on the same object to include the opening separator and placed lore in the history sequence. Interceptors can identify a synthetic separator by \`__isHistoryPrefix\`, an example or inserted history entry by \`__isHistoryItem\`, and a preformatted name by \`__historyNameAdded\`.\r
 \r
 | Field | Contents |\r
 |---|---|\r
 | \`ctx.assemblyId\` | Correlates calls for one assembly or preview batch. Token-count probes get a separate ID. |\r
 | \`ctx.env.promptBlock\` | Current block's \`id\`, \`name\`, \`marker\`, \`role\`, \`position\`, and \`depth\`, when evaluating a block. |\r
 | \`ctx.env.extra.presetMetadata\` | Preset metadata keyed by the owning extension's identifier, containing that extension's namespace. |\r
-| \`ctx.env.extra.activatedWorldInfoEntries\` | During assembly, selected entries after activation and budgeting, before native macro expansion. Entries moved to outlet-only placement report position \`8\`. |\r
+| \`ctx.env.extra.activatedWorldInfoEntries\` | In assembly and chat-backed owner previews, selected entries after activation and budgeting, before native macro expansion. Outlet-only entries report position \`8\`. A [named outlet](world-info-interceptor.md#owner-placements) carries its \`slotName\` separately from the source text. |\r
 \r
 Loom previews, dry runs and token-count probes pass \`ctx.commit === false\`. Keep extension state changes behind this flag. Spindle's macro write guard rejects host mutations covered by the guard and keeps nested macro resolves in dry mode for owned preset calls. An owner must return a string or a result with a string \`text\`, including when the intended output is empty.\r
 \r
@@ -21674,10 +21845,10 @@ const { text } = await spindle.macros.resolve(\r
 | Parameter | Type | Description |\r
 |---|---|---|\r
 | \`template\` | \`string\` | Text containing \`{{macro}}\` placeholders |\r
-| \`options.chatId\` | \`string?\` | Chat ID for full context (messages, variables, etc.) |\r
-| \`options.characterId\` | \`string?\` | Character ID (inferred from chat if omitted) |\r
+| \`options.chatId\` | \`string?\` | Chat ID for message and variable context. Requires \`chats\`. |\r
+| \`options.characterId\` | \`string?\` | Character ID. Requires \`characters\`, including when inferred from the chat. |\r
 | \`options.userId\` | \`string?\` | For operator-scoped extensions only |\r
-| \`options.commit\` | \`boolean?\` | Defaults to \`true\`. Set to \`false\` for a dry / non-committing resolve. |\r
+| \`options.commit\` | \`boolean?\` | Defaults to \`true\` with \`chat_mutation\`. Set to \`false\` for a dry resolve. Without \`chat_mutation\`, resolution runs in dry mode. |\r
 \r
 **Returns:** \`Promise<{ text: string; diagnostics: Array<{ message: string; offset: number; length: number }> }>\`\r
 \r
@@ -21705,6 +21876,8 @@ When \`commit: false\` is active:\r
 This lets extensions cleanly separate preview/display parsing from generation-time state mutation.\r
 \r
 ### Context Levels\r
+\r
+Context follows current permissions. Persona data requires \`personas\`, model context requires \`generation\`, and regex macros require \`regex_scripts\`. Pull-model macro handlers also receive a scoped snapshot of the environment. Add the applicable permission if your handler reads chat content, character or persona fields, preset metadata, or activated world entries.\r
 \r
 The macros that resolve depend on how much context you provide:\r
 \r
@@ -25627,6 +25800,20 @@ One interceptor per extension; a second registration replaces the first.\r
 \`\`\`ts\r
 interface WorldInfoInterceptorCtx {\r
   purpose?: 'prompt' | 'query'\r
+  dryRun?: boolean\r
+  ownsPreset?: true\r
+  matchedTags?: string[]\r
+  ownedPreset?: {\r
+    id: string\r
+    metadata: unknown\r
+    promptVariables: Record<string, string | number>\r
+    promptVariableDefaults: Record<string, string | number>\r
+    userName: string\r
+    charName: string\r
+    personaText: string\r
+    model: string\r
+    frameVariables?: Record<string, string>\r
+  }\r
   chatId: string\r
   characterId: string\r
   userId?: string\r
@@ -25651,6 +25838,7 @@ interface WorldInfoInterceptorEntry {\r
   keysecondary: string[]\r
   position: number\r
   outlet_name?: string | null\r
+  role: string | null\r
   depth: number\r
   priority: number\r
   probability: number\r
@@ -25669,6 +25857,8 @@ interface WorldInfoInterceptorEntry {\r
   exclude_greeting: boolean\r
   scan_depth: number | null\r
   order_value: number\r
+  placement?: WorldInfoPlacement\r
+  scan?: WorldInfoScanOptions\r
   outputOrder?: "selection" | "insertion"\r
   // Which attachment scope contributed the entry's book to this chat.\r
   // When a book is attached at multiple scopes the narrowest one wins.\r
@@ -25691,11 +25881,37 @@ interface WorldInfoInterceptorMessage {\r
 \r
 \`chatMetadata\` is the chat-level metadata blob. Persist cross-turn state here via \`spindle.chats.update\`; the snapshot is read-only.\r
 \r
+Level 2 of \`owned-preset-evaluation-v1\` supplies \`ownedPreset\` only to the active preset owner. Its metadata contains the owner's namespace. The names, persona text and model come from the same resolved request as the prompt blocks, including persona add-ons and the selected connection. The flattened variables include defaults, saved overrides and the current request's profile or editor values. When the owner prepares a [message frame](macros.md#extension-owned-preset-evaluation), the owner's \`messages\` excludes hidden drafts and reflects the processed turns. \`frameVariables\` carries request-local values. Use this snapshot when evaluating \`selectionContent\`.\r
+\r
+Queries and \`dryRun\` calls use the same write guard as read-only macro resolution. Guarded Spindle writes reject, and nested \`spindle.macros.resolve\` calls inherit \`commit: false\`. Keep extension-local side effects behind these flags as well.\r
+\r
 \`activationSettings\` contains the host scan depth and recursion limit for this prompt. A null scan depth uses all available messages. A recursion limit of \`0\` disables recursion.\r
 \r
 ## Return Value\r
 \r
 \`\`\`ts\r
+type WorldInfoPlacement = (\r
+  | { type: "outlet_only", slotName?: string }\r
+  | { type: "chat_depth", role: "system" | "user" | "assistant", direction: "from_start" | "from_end", depth: number }\r
+  | { type: "preset_block", marker: string, side: "before" | "after", prepend?: boolean, last?: true, shared?: true }\r
+) & { ownerData?: Record<string, string> }\r
+\r
+interface WorldInfoScanOptions {\r
+  excludeGreeting?: boolean\r
+  messageStart?: number\r
+  primaryKeys?: string[]\r
+  secondaryGroups?: string[][]\r
+  excludedGroups?: { keys: string[], all?: boolean }[]\r
+  matchWholeWords?: boolean\r
+  regexLiterals?: boolean\r
+  literalMode?: "risu"\r
+  sourceOrder?: number\r
+  preventRecursion?: true\r
+  excludeRecursion?: true\r
+  priority?: number\r
+  probabilities?: number[]\r
+}\r
+\r
 interface WorldInfoInterceptorResult {\r
   disabled?: string[]\r
   enabled?: string[]\r
@@ -25704,11 +25920,15 @@ interface WorldInfoInterceptorResult {\r
     id: string\r
     content?: string\r
     selectionContent?: string\r
+    placement?: WorldInfoPlacement\r
+    scan?: WorldInfoScanOptions\r
     outputOrder?: "selection" | "insertion"\r
   }[]\r
   additionalEntries?: WorldInfoInterceptorEntry[]\r
+  notifyOnMatch?: { id: string, tag: string }[]\r
   activationOverrides?: {\r
     disableRecursion?: true\r
+    sourceTokenBudget?: number\r
   }\r
 }\r
 \`\`\`\r
@@ -25722,18 +25942,56 @@ Return \`void\` or omit all fields for a no-op pass-through. The fields are inde
 | \`forced\` | Sets \`constant: true\` for this turn (activates regardless of key match). No effect if any handler voted to disable. Independent of \`enabled\`. To force a stored-disabled entry, vote both \`enabled\` and \`forced\`. |\r
 | \`mutated.content\` | Replaces the content inserted for this prompt. The stored entry is unchanged. |\r
 | \`mutated.selectionContent\` | Replaces content only for selection, duplicate checks, and token limits. |\r
+| \`mutated.scan\` | Overrides the search for this assembly when \`spindle.contracts.worldInfoScanOptions === 1\`. See [Scan options](#scan-options). |\r
 | \`mutated.outputOrder\` | \`"insertion"\` requests insertion order after selection. \`"selection"\` clears an earlier request. Omission leaves the current request unchanged. |\r
 | \`mutated.placement\` | On hosts with \`spindle.host.capabilities['owned-preset-evaluation-v1'] >= 1\`, \`{ type: "outlet_only" }\` suppresses direct insertion during prompt assembly. The entry still participates in activation and budgeting, can contribute to \`outlet_name\`, and remains visible to explicit World Info queries. |\r
 | \`additionalEntries\` | Adds candidates for this prompt only. They go through normal activation and are never saved. The host scopes their IDs to this extension and chat. A malformed or duplicate entry fails the prompt build, because silently dropping it would change the prompt with no sign of why. Needs \`spindle.host.capabilities['world-info-additional-entries-v1']\`. |\r
 | \`activationOverrides.disableRecursion\` | Disables recursive activation for this prompt. |\r
+| \`activationOverrides.sourceTokenBudget\` | The preset owner can set a nonnegative token limit for entries with \`scan.sourceOrder\`. Zero excludes all these rows. The host's global cap still applies. |\r
 \r
-Mutating an entry that another interceptor disabled is allowed but inert.\r
+A mutation has no effect if an interceptor disabled the entry.\r
+\r
+## Owner placements\r
+\r
+Use \`scan.preventRecursion\` with \`sourceOrder\` to keep an entry from triggering a new pass or sharing its text with later entries. This only affects the intercepted copy. A source entry cannot raise the host's recursion limit.\r
+\r
+When a preset owner supplies \`sourceOrder\`, \`scan.excludeRecursion: true\` restricts this entry's search to chat messages. It may still share its own text after activation. The owner can also supply \`scan.priority\` as a signed safe integer for request-local priority checks and budget selection. Zero is a valid override. Neither setting changes the saved book.\r
+\r
+An owner may set \`scan.probabilities\` alongside \`sourceOrder\` to replace the entry's single threshold with a nonempty list of percentages from 0 to 100. All checks must pass. For a list with a nontrivial threshold the host draws each roll in order even after a failure, then retries the full list if another entry requests a new pass. The saved entry stays unchanged.\r
+\r
+A source-ordered entry with probability enabled rolls on each eligible pass until admitted, including constants. A positive threshold accepts an equal roll. A forced activation bypasses the roll. A row with \`exclude_recursion\` can retry a failed probability check on its original chat match without consuming recursive text. The host recomputes random decisions between preview and generation. An empty source match can request a new source pass without retrying native rows.\r
+\r
+Setting \`scan.sourceOrder\` opts the row into priority-based token selection, including constant and forced rows. Discovery order breaks ties in the keyword pass. The host estimates at least one token per ordered entry, using \`selectionContent\` if provided. The entry count limit still reserves a slot for each constant. Source-ordered constants compete with the surviving matches in their original budget order. Native constants retain their usual exemption. Each source-ordered row keeps its identity during content deduplication. The owner can still edit an empty target after selection. Activation groups and token limits still apply.\r
+\r
+At level 2, the active preset owner can add a \`slotName\` to \`outlet_only\`. For example, return \`{ id, content: body, placement: { type: "outlet_only", slotName: "intro" } }\`. The owner receives \`slotName\` on the selected entry during assembly and preview. Recursive search uses the body. The name stays separate from \`outlet_name\` and never contributes to the token budget.\r
+\r
+For operations that depend on the final selection, the owner can attach \`ownerData\` to any placement. A depth or block placement still inserts the entry in the designated position. This string-to-string map travels with the selected entry in the owner snapshot. It stays out of recursive search and token estimates. Entries with \`slotName\` or \`ownerData\` retain distinct identities even if their text matches. The host still applies keyword checks, group selection and the activation budget. Both fields are scoped to the active preset owner.\r
+\r
+A named outlet can set a temporary variable used elsewhere in the block. The host keeps its nonempty source even when \`selectionContent\` is empty. Two distinct named entries with identical text both survive content deduplication. Entry IDs, groups, activation rules and token budgets still apply. The host uses \`selectionContent\` for token estimates.\r
+\r
+When the preset opts into \`includeNewChatPromptInHistory\`, an owned \`chat_depth\` placement keeps its history index even if the evaluated text is empty. This lets the owner's prompt interceptor slice the history before omitting blank entries. The host filters any remaining empty messages after interception.\r
+\r
+An owner can also place an entry before or after a preset block marker with \`preset_block\`. The host supplies \`ctx.env.extra.worldInfoEntryId\` when it requests the rendered entry for the block. Use \`prepend\` to place the entry at the front of its side, \`last\` to place it after ordinary entries on that side and \`shared\` to reuse its rendered message across repeated markers. When a world info marker appears more than once, each occurrence receives its owner placements. The native entries and marker pins appear only once. Other extensions can use unnamed outlets or chat-depth placements.\r
+\r
+## Owner notification after activation\r
+\r
+For an owned preset, return \`notifyOnMatch\` with candidate IDs and opaque string tags. The host resolves prompt-local IDs and calls the same interceptor once more if any requested entries activated. This happens after keyword, recursion and probability checks, before group and budget filtering affects the list. Use this for effects such as remembering the first successful match, including an entry that later exceeds the token budget.\r
+\r
+In the second call, \`ctx.matchedTags\` contains the tags for successful matches. The chat and user IDs identify the original request. The entries, messages and metadata are empty. Handle this call before scanning entries. Its return value is ignored. An exception fails the assembly. Queries, dry runs and other extensions receive no match notification.\r
+\r
+## Scan options\r
+\r
+Use \`excludeGreeting\` to remove the greeting before applying a scan window. With \`messageStart\`, the window starts at the specified JavaScript slice offset. Set \`primaryKeys\` to replace the primary alternatives for this pass only. An empty list rules out keyword matches. Each group in \`secondaryGroups\` needs at least one matching key. An empty array clears the saved secondary requirement for this request. Set \`regexLiterals\` to preserve flags in regular expression keys. When the preset owner also supplies \`sourceOrder\`, this enables regex matching for the current scan even if the stored entry lacks that flag. The \`"risu"\` literal mode handles inline comments and space-delimited word boundaries.\r
+\r
+Use \`matchWholeWords\` to override the entry's literal word boundaries for this request. A match in any \`excludedGroups\` query prevents keyword activation. These queries share the positive keys' scan window, word boundaries, and regex rules. With \`all: true\`, every literal key must occur in every scanned message or recursive entry. Regex queries always use alternatives. One malformed literal regex invalidates its group. Constants skip keyword queries.\r
+\r
+A preset owner can supply a nonnegative integer \`sourceOrder\` on each participating row. The owner snapshot returns the original \`sourceOrder\` for each selected row alongside \`activationOrder\`. Source indices remain stable when earlier entries are inactive or over budget. When recursion is enabled, a later source row sees each earlier match immediately, with or without exclusion queries. An earlier row triggered by a later one waits until the next pass. A zero recursion limit disables both kinds of propagation. Native rows continue to receive matches in batches. The host uses the same order for insertion and chat-depth ties on participating entries. Later exclusions cannot revoke earlier matches. The host keeps its recursion limit, grouping and budget rules.\r
 \r
 ## Output Order\r
 \r
-\`outputOrder: "insertion"\` sorts selected entries by \`order_value\` ascending after token-budget selection. Equal values appear in reverse selection order. This changes prompt order only.\r
+\`outputOrder: "insertion"\` sorts selected entries by \`order_value\` ascending after token-budget selection. Equal values appear in reverse selection order by default. Among rows with \`sourceOrder\`, equal values instead use ascending priority, then reverse discovery order. This changes prompt order only.\r
 \r
-Each extension reorders only the entries it requested; other entries keep their positions in the selected list. The last request for an entry wins. Explicit chat-depth placements keep their existing order.\r
+Each extension reorders only the entries it requested; other entries keep their positions in the selected list. The last request for an entry wins. Chat-depth rows are sorted separately before placement.\r
 \r
 Requires \`spindle.contracts.worldInfoOutputOrdering === 1\`. Types are included in \`lumiverse-spindle-types\` 0.6.33.\r
 \r
@@ -25753,7 +26011,7 @@ After one interceptor disables recursion, later interceptors receive \`maxRecurs
 \r
 ## Timeout\r
 \r
-Each interceptor runs inside a 10-second wall-clock budget. On timeout or thrown error: the chain logs the failure and forwards the previous entry list to the next handler. World info activation itself never aborts.\r
+Each interceptor has 10 seconds to respond. A timeout or error in the active preset owner's interceptor fails the prompt or preview. For other interceptors, the host logs the failure and continues with the previous entries. Invalid additional candidates and invalid scan options fail the request.\r
 \r
 !!! warning "Users notice the wait"\r
     The interceptor fires before activation, which fires before prompt assembly, which fires before the LLM call. Slow handlers add visible latency before the first streamed token.\r
@@ -26784,6 +27042,85 @@ spindle.log.info('Structured Prefill loaded!')\r
 4. The \`generation_parameters\` permission allows the \`parameters\` field to be merged into the outgoing request\r
 5. Works with any OpenAI-compatible provider that supports \`response_format: { type: "json_schema" }\`\r
 `,
+    "developer/frontend-api/assets.md": `# Frontend Assets\r
+\r
+Serve build chunks, models, audio, fonts, and other files from your extension repository without bundling them into the entry module or streaming them through the backend worker.\r
+\r
+Feature-detect the API on older hosts:\r
+\r
+\`\`\`ts\r
+if (ctx.assets && (ctx.host.capabilities['frontend-assets-v1'] ?? 0) >= 1) {\r
+  const url = ctx.assets.url('models/body.glb')\r
+  const response = await fetch(url)\r
+}\r
+\`\`\`\r
+\r
+## Manifest\r
+\r
+Assets are served from a directory relative to the extension repository root. If \`frontend_assets_dir\` is omitted, it defaults to the directory containing \`entry_frontend\` (usually \`dist/\`):\r
+\r
+\`\`\`json\r
+{\r
+  "entry_frontend": "dist/frontend.js",\r
+  "entry_frontend_widget": "dist/widget.js",\r
+  "frontend_assets_dir": "dist"\r
+}\r
+\`\`\`\r
+\r
+All requested paths are resolved inside this directory. Hidden or symlinked asset roots, symlinks inside the tree, dot-prefixed files/directories, \`..\` paths, absolute paths, and backslashes are rejected. The default \`dist/\` directory exposes every non-hidden file in it (including backend bundles and source maps) to any user who can see the extension; use a dedicated \`frontend_assets_dir\` if you need to narrow that. Do not place credentials or other secrets in the asset directory.\r
+\r
+## API\r
+\r
+### \`ctx.assets.url(relativePath)\`\r
+\r
+Returns a versioned, same-origin URL for a file under the frontend asset directory:\r
+\r
+\`\`\`ts\r
+const modelUrl = ctx.assets.url('models/body.glb')\r
+const response = await fetch(modelUrl)\r
+const bytes = await response.arrayBuffer()\r
+\`\`\`\r
+\r
+Paths are slash-separated and relative to the asset directory. A leading \`./\` is accepted; empty segments, \`.\`/\`..\` segments, hidden segments, absolute paths, and backslashes throw. When the host has an asset fingerprint, the URL puts the version in the path (\`/frontend-assets-v/<version>/...\`) and is served with immutable caching. Path versioning means relative chunk imports inherit the version, so updating an extension cannot reuse stale modules from the browser's module map. Unversioned URLs revalidate through the ETag.\r
+\r
+Use the returned URL with \`fetch()\`, \`<img>\`, \`<audio>\`, \`<link>\`, or \`@font-face\`.\r
+\r
+### \`ctx.assets.loadModule(relativePath)\`\r
+\r
+Imports an ES module from the asset directory and resolves with its module namespace:\r
+\r
+\`\`\`ts\r
+const body3d = await ctx.assets.loadModule<typeof import('./body3d')>('body3d.js')\r
+\`\`\`\r
+\r
+Because the module is imported from the authenticated asset URL, relative \`import()\` and static chunk imports inside it resolve under the same asset directory. This is the supported path for code-split builds. The promise rejects if the extension frontend unloads while the module is loading.\r
+\r
+## Entry modules and code splitting\r
+\r
+When \`entry_frontend\` (or \`entry_frontend_widget\`) is inside the frontend asset directory, the host loads the entry itself from the asset route instead of creating a \`blob:\` URL. Relative imports emitted by Bun or Vite splitting therefore resolve to sibling chunks:\r
+\r
+\`\`\`ts\r
+// dist/frontend.js (emitted by a split build)\r
+import { setupBody3D } from './chunks/body3d.js'\r
+\r
+export function setup(ctx) {\r
+  // chunks/body3d.js is fetched from\r
+  // /api/v1/spindle/<extensionId>/frontend-assets-v/<version>/chunks/body3d.js\r
+  void setupBody3D\r
+}\r
+\`\`\`\r
+\r
+Extensions that place the entry outside a declared \`frontend_assets_dir\` keep the legacy blob-entry loader; they can still use \`ctx.assets.url()\` and \`ctx.assets.loadModule()\`.\r
+\r
+## Caching and safety\r
+\r
+- The route is session-authenticated and only serves extensions visible to the current viewer.\r
+- JavaScript assets (\`.js\`, \`.mjs\`, \`.cjs\`) are scanned with the same frontend capability checks as \`entry_frontend\`; blocked files return \`400\` before any \`304\` conditional response.\r
+- Non-JavaScript responses carry a restrictive \`Content-Security-Policy\` and \`X-Content-Type-Options: nosniff\`.\r
+- \`entry_frontend\`, \`entry_frontend_widget\`, and \`entry_backend\` must be regular non-hidden files inside the repository; symlinked or hidden entries are rejected.\r
+- Directory fingerprints are bounded and cached briefly, then invalidated on install/update/build/remove.\r
+- Serving an asset never exposes its absolute filesystem path in the manifest or response.\r
+`,
     "developer/frontend-api/backend-communication.md": "# Frontend-to-Backend Communication\r\n\r\n## `ctx.sendToBackend(payload)`\r\n\r\nSend a message to your backend runtime.\r\n\r\nFor backend-spawned, long-lived frontend loops with `ready()`, `heartbeat()`, and graceful stop handling, use [Frontend Process Lifecycle](processes.md) instead.\r\n\r\n```ts\r\nctx.sendToBackend({ type: 'fetch_data', query: 'hello' })\r\n```\r\n\r\n## `ctx.onBackendMessage(handler)`\r\n\r\nReceive messages from your backend runtime.\r\n\r\n```ts\r\nconst unsub = ctx.onBackendMessage((payload) => {\r\n  console.log('Got from backend:', payload)\r\n})\r\n```\r\n\r\nMessages are JSON-serializable objects. A common pattern is to use a `type` field for routing on both sides.\r\n\r\nThe transport is runtime-mode independent: `process`, `sandbox`, and `worker` all use the same extension messaging API.\r\n\r\n## Startup readiness\r\n\r\nLumiverse auto-readies legacy frontends as soon as `setup(ctx)` returns. That preserves existing extensions, but it also means startup messages can be replayed immediately after setup completes.\r\n\r\nIf your frontend keeps booting asynchronously and is not ready to receive startup traffic yet, opt into manual readiness:\r\n\r\n```ts\r\nexport function setup(ctx: SpindleFrontendContext) {\r\n  ctx.deferReady()\r\n\r\n  const unsub = ctx.onBackendMessage((payload: any) => {\r\n    // Register handlers synchronously before calling ready().\r\n  })\r\n\r\n  void initializeUi().finally(() => {\r\n    ctx.ready()\r\n  })\r\n\r\n  return () => {\r\n    unsub()\r\n  }\r\n}\r\n```\r\n\r\nRules:\r\n\r\n- Call `ctx.deferReady()` during `setup()` before it returns.\r\n- Call `ctx.ready()` once your handlers and initial UI shell are safe to receive queued startup messages.\r\n- If your startup flow depends on backend replies, call `ctx.ready()` as soon as those handlers are installed instead of waiting on the replies themselves.\r\n- If you do nothing, Lumiverse falls back to legacy auto-ready behavior.\r\n- If you call `ctx.deferReady()` but never call `ctx.ready()`, Lumiverse eventually auto-recovers and flushes the queue after a timeout.\r\n",
     "developer/frontend-api/client-info.md": `# Client detection\r
 \r
@@ -27452,6 +27789,7 @@ Frontend UI can follow two supported rendering paths:\r
 |----------|-----------|-------------|\r
 | [Client Detection](client-info.md) | Free | Identify browser tabs, PWAs, desktop apps, and iOS/Android apps, with native bridge discovery |\r
 | [UUIDs](uuid.md) | Free | Generate UUID v4 or v7 strings synchronously, including over plain HTTP |\r
+| [Frontend Assets](assets.md) | Free | Serve build chunks, models, audio, and other files through an authenticated versioned route with \`ctx.assets\` |\r
 | [Chat Composer](composer.md) | Free (\`send\` needs \`generation\`) | Read, replace or insert the chat draft and send it through the host's send path |\r
 | [DOM Helper](dom-helper.md) | Free | Inject sanitized HTML/CSS in the host DOM, target specific chat messages with virtualizer-safe replay, and create host-managed sandbox frames |\r
 | [UI Event Helpers](ui-events-helper.md) | Free | Keyboard/Drawer/Settings state and DOM Action delegation |\r
@@ -30315,6 +30653,7 @@ Every extension needs a \`spindle.json\` at the repository root.\r
 | \`entry_backend\` | No | Path to backend entry. Default: \`"dist/backend.js"\` |\r
 | \`entry_frontend\` | No | Path to frontend entry. Default: \`"dist/frontend.js"\` |\r
 | \`entry_frontend_widget\` | No | Path to an optional lightweight frontend entry used only by native Lumiverse Desktop floating-widget pop-outs. The module must export \`setupWidget(ctx, target)\`. If omitted, pop-outs use \`entry_frontend\` and its normal \`setup(ctx)\` export for backward compatibility. |\r
+| \`frontend_assets_dir\` | No | Directory (relative to the extension repository root) exposed through the authenticated frontend-assets endpoint and \`ctx.assets\`. Defaults to the directory containing \`entry_frontend\` (usually \`dist/\`). Hidden components and symlinked directories are rejected; every non-hidden file under it is readable by users who can see the extension. |\r
 | \`minimum_lumiverse_version\` | No | Minimum Lumiverse version required |\r
 | \`storage_seed_files\` | No | Files/directories to copy into extension storage on install (see below) |\r
 | \`interceptorTimeoutMs\` | No | Per-extension override (in milliseconds) for how long the host will wait for this extension's interceptor to return. See [Interceptor Timeout](#interceptor-timeout) below |\r
@@ -30358,6 +30697,20 @@ Seed files let you ship default data (config templates, databases, assets) that 
 | \`to\` | \`string\` | same as \`from\` | Destination path relative to extension storage root |\r
 | \`overwrite\` | \`boolean\` | \`false\` | If \`true\`, overwrite existing files on update |\r
 | \`required\` | \`boolean\` | \`false\` | If \`true\`, fail installation when the source file is missing |\r
+\r
+## Frontend Assets\r
+\r
+Files in the extension repository can be served to the frontend through an authenticated, versioned route instead of being embedded in the entry bundle. By default the host serves the directory containing \`entry_frontend\` (for example \`dist/\`):\r
+\r
+\`\`\`json\r
+{\r
+  "entry_frontend": "dist/frontend.js",\r
+  "entry_frontend_widget": "dist/widget.js",\r
+  "frontend_assets_dir": "dist"\r
+}\r
+\`\`\`\r
+\r
+When the entry is inside that directory, split-build chunks loaded with relative imports resolve automatically. Extensions can also fetch arbitrary files or import modules explicitly through [\`ctx.assets\`](../frontend-api/assets.md). JavaScript assets are scanned with the frontend safety checks before being served; symlink, hidden-path, and path-traversal escapes are rejected. Entry files (\`entry_frontend\`, \`entry_frontend_widget\`, \`entry_backend\`) must be regular, non-hidden files inside the repository.\r
 \r
 ## Interceptor Timeout\r
 \r
@@ -59021,7 +59374,7 @@ function stripTextToolCallSyntax(content) {
   for (let i = 0;i < 4 && PAIRED_TAG_RX.test(out); i++) {
     out = out.replace(PAIRED_TAG_RX, "");
   }
-  out = out.replace(ORPHAN_OPEN_RX, "").replace(ORPHAN_CLOSE_RX, "");
+  out = out.replace(ORPHAN_OPEN_RX, "").replace(ORPHAN_CLOSE_RX2, "");
   return out.replace(/\n{3,}/g, `
 
 `).trim();
@@ -59271,6 +59624,8 @@ async function* runAgent(input) {
         } else if (ev.type === "reasoning") {
           streamedReasoningChars += ev.token.length;
           yield { type: "llm_reasoning", token: ev.token };
+        } else if (ev.type === "reclassify") {
+          yield { type: "llm_reclassified" };
         } else {
           sawDoneEvent = true;
           content = ev.response.content;
@@ -59610,7 +59965,7 @@ ${fillPrompt(tool_economy_nudge_default, { COUNT: callsSinceProgress })}` };
   };
 }
 var PARALLEL_TOOL_CONCURRENCY = 5, SPILL_ENVELOPE_SENTINEL = `{
-  "spilled": true`, DEFAULT_CONTEXT_TOKENS = 400000, DEFAULT_MAX_TURNS = 40, TOOL_ECONOMY_NUDGE_EVERY = 12, TOOL_ECONOMY_FREE, TPM_WINDOW_MS = 60000, tpmWindows, rpmWindows, TEXT_TOOL_TAG_NAMES = "(?:invoke|tool_use|tool_call|function_call|function_calls|parameter)", PAIRED_TAG_RX, ORPHAN_OPEN_RX, ORPHAN_CLOSE_RX, TEXT_TOOL_CALL_RX;
+  "spilled": true`, DEFAULT_CONTEXT_TOKENS = 400000, DEFAULT_MAX_TURNS = 40, TOOL_ECONOMY_NUDGE_EVERY = 12, TOOL_ECONOMY_FREE, TPM_WINDOW_MS = 60000, tpmWindows, rpmWindows, TEXT_TOOL_TAG_NAMES = "(?:invoke|tool_use|tool_call|function_call|function_calls|parameter)", PAIRED_TAG_RX, ORPHAN_OPEN_RX, ORPHAN_CLOSE_RX2, TEXT_TOOL_CALL_RX;
 var init_loop = __esm(() => {
   init_llm();
   init_cache_control();
@@ -59628,7 +59983,7 @@ var init_loop = __esm(() => {
   rpmWindows = new Map;
   PAIRED_TAG_RX = new RegExp(`<\\s*${TEXT_TOOL_TAG_NAMES}\\b[\\s\\S]*?<\\/\\s*${TEXT_TOOL_TAG_NAMES}\\s*>`, "gi");
   ORPHAN_OPEN_RX = new RegExp(`<\\s*${TEXT_TOOL_TAG_NAMES}\\b[^>]*>`, "gi");
-  ORPHAN_CLOSE_RX = new RegExp(`<\\/\\s*${TEXT_TOOL_TAG_NAMES}\\s*>`, "gi");
+  ORPHAN_CLOSE_RX2 = new RegExp(`<\\/\\s*${TEXT_TOOL_TAG_NAMES}\\s*>`, "gi");
   TEXT_TOOL_CALL_RX = /<\s*(?:invoke|tool_use|tool_call|function_call|function_calls)\b/i;
 });
 
@@ -59803,6 +60158,16 @@ function accountProbes(spindle2, refresh) {
   };
 }
 var init_probe = () => {};
+
+// src/state/assistant-blocks.ts
+function reclassifyTextAsReasoning(blocks, fromIndex) {
+  const cut = Math.max(0, Math.min(fromIndex, blocks.length));
+  const turn = blocks.slice(cut);
+  const content = turn.map((b) => b.type === "text" || b.type === "reasoning" ? b.content : "").filter((t) => t.trim().length > 0).join(`
+`);
+  const rest = turn.filter((b) => b.type !== "text" && b.type !== "reasoning");
+  return [...blocks.slice(0, cut), ...content ? [{ type: "reasoning", content }] : [], ...rest];
+}
 
 // src/state/permissions.ts
 function computeMissing() {
@@ -60617,6 +60982,7 @@ async function handleGetSettings(userId) {
     debugLogging: settings.debugLogging,
     requireChangeApproval: settings.requireChangeApproval,
     reasoningEffort: settings.reasoningEffort,
+    reasoningDisplay: settings.reasoningDisplay,
     askMaxQuestions: settings.askMaxQuestions,
     askMaxOptions: settings.askMaxOptions,
     askHeaderMaxChars: settings.askHeaderMaxChars,
@@ -60699,6 +61065,7 @@ async function handleUpdateSettings(msg, userId) {
     debugLogging: msg.debugLogging ?? false,
     requireChangeApproval: msg.requireChangeApproval ?? prior.requireChangeApproval,
     reasoningEffort: msg.reasoningEffort ?? prior.reasoningEffort,
+    reasoningDisplay: msg.reasoningDisplay ?? prior.reasoningDisplay,
     autoCompaction: msg.autoCompaction ?? prior.autoCompaction,
     autoRetries: coerceAutoRetries(msg.autoRetries ?? prior.autoRetries),
     askMaxQuestions: msg.askMaxQuestions ?? prior.askMaxQuestions,
@@ -61111,6 +61478,11 @@ async function compactSession(sessionId, userId, trigger, connectionId) {
               assistant.blocks.push(currentReasoning);
             } else
               currentReasoning.content += ev.token;
+            break;
+          case "llm_reclassified":
+            assistant.blocks = reclassifyTextAsReasoning(assistant.blocks, turnStartBlocks);
+            currentText = null;
+            currentReasoning = null;
             break;
           case "tool_started": {
             currentText = null;
@@ -62711,6 +63083,11 @@ async function handleSendMessageInternal(s, userId, connectionIdOverride, fronte
               assistant.blocks.push(currentReasoningBlock);
             } else
               currentReasoningBlock.content += ev.token;
+            break;
+          case "llm_reclassified":
+            assistant.blocks = reclassifyTextAsReasoning(assistant.blocks, turnStartBlocks);
+            currentTextBlock = null;
+            currentReasoningBlock = null;
             break;
           case "tool_started":
             currentTextBlock = null;

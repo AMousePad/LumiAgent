@@ -7905,7 +7905,7 @@ var MESSAGE_STYLES = `
 .la-tool-body pre { max-height:240px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
 .la-reasoning { border:0; background:none; margin:8px 0; padding:0; }
 .la-reasoning-toggle { border:0; background:transparent; color:var(--lumiverse-text-muted); font:inherit; font-size:11px; min-height:32px; padding:5px 0; cursor:pointer; }
-.la-reasoning-body { max-height:240px; overflow:auto; padding:10px 12px; border-left:2px solid var(--lumiverse-border); font-size:12px; line-height:1.65; white-space:pre-wrap; }
+.la-reasoning-body { max-height:240px; overflow:auto; padding:10px 12px; border-left:2px solid var(--lumiverse-border); font-size:12px; line-height:1.65; white-space:normal; overflow-wrap:anywhere; }
 .la-run-notice { border-left:3px solid var(--lumiverse-primary); border-radius:0 8px 8px 0; padding:10px 12px; margin:12px 0; background:var(--la-conversation-soft); font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
 .la-run-notice.is-error { border-color:var(--lumiverse-danger,var(--lumiverse-primary)); }
 .la-run-notice summary { cursor:pointer; font-weight:550; }
@@ -9272,7 +9272,7 @@ ${LOADERS_CSS}
   cursor: pointer; user-select: none;
   display: flex; align-items: center; gap: 4px;
 }
-.la-reasoning-body { display: none; margin-top: 6px; white-space: pre-wrap; font-style: normal; }
+.la-reasoning-body { display: none; margin-top: 6px; font-style: normal; }
 .la-reasoning.is-open .la-reasoning-body { display: block; }
 
 /* Tool call card */
@@ -13539,6 +13539,25 @@ function timelineStep(block, index, reveal, source) {
     return text;
   } };
 }
+function buildThinkingBlock(onOpen) {
+  const root = el2("div", "la-reasoning la-msg-block");
+  const toggle = el2("button", "la-reasoning-toggle", "▸ Thinking");
+  toggle.type = "button";
+  toggle.setAttribute("aria-expanded", "false");
+  const body = el2("div", "la-reasoning-body");
+  let opened = false;
+  toggle.addEventListener("click", () => {
+    const open = root.classList.toggle("is-open");
+    toggle.textContent = open ? "▾ Thinking" : "▸ Thinking";
+    toggle.setAttribute("aria-expanded", String(open));
+    if (open && !opened) {
+      opened = true;
+      onOpen?.(body);
+    }
+  });
+  root.append(toggle, body);
+  return { root, body };
+}
 function isCompactionPlaceholder(block) {
   return block.type === "text" && block.content === "[Compacting context, writing handoff notes...]";
 }
@@ -13585,7 +13604,8 @@ function renderStaticAssistant(msg, deps, allEdits) {
   progress.update(msg.activity && msg.status !== "streaming" ? { ...msg.activity, phase: msg.status, thinkingSince: undefined } : msg.activity);
   if (msg.blocks.some((block) => block.type === "tool") || msg.preview?.toolCount)
     bubble.append(activity.root);
-  if (msg.blocks.some((block) => block.type === "tool" || block.type === "reasoning") || msg.preview?.toolCount)
+  const splitThinking = deps.reasoningDisplay === "steps";
+  if (!splitThinking && (msg.blocks.some((block) => block.type === "tool" || block.type === "reasoning") || msg.preview?.toolCount))
     bubble.append(reasoning.root);
   for (const [index, block] of msg.blocks.entries()) {
     if (isCompactionPlaceholder(block))
@@ -13602,6 +13622,12 @@ function renderStaticAssistant(msg, deps, allEdits) {
         mountInlineContent(textBlock, (offset) => source.detail(blockIndex, offset), true);
     } else if (block.type === "warning") {
       bubble.append(runNotice(block.message));
+    } else if (block.type === "reasoning" && splitThinking) {
+      if (!msg.preview?.truncated && block.content.trim().length === 0)
+        continue;
+      const thinking = buildThinkingBlock(source && msg.preview?.truncated ? (body) => mountInlineContent(body, (offset) => source.detail(blockIndex, offset), true) : undefined);
+      thinking.body.append(renderMarkdown(block.content));
+      bubble.append(thinking.root);
     } else if (block.type === "reasoning") {
       reasoning.add(timelineStep(block, blockIndex, activity.reveal, source));
     } else if (block.type === "tool") {
@@ -13727,6 +13753,8 @@ function createStreamingAssistant(deps, source, compaction = false) {
   let textBlock = null;
   let liveReasoning = null;
   let reasoningSequence = 0;
+  const splitThinking = deps.reasoningDisplay === "steps";
+  let liveThinking = null;
   const activity = createActivitySummary(source ? { load: async (start, callId) => {
     const page = await source.activity("tools", start, callId);
     return { ...page, steps: page.items.flatMap(({ block, blockIndex }) => block.type !== "tool" ? [] : [{ id: block.call_id, title: block.name, state: block.is_error ? "error" : block.result === undefined ? "running" : "done", render() {
@@ -13764,6 +13792,8 @@ function createStreamingAssistant(deps, source, compaction = false) {
   const flushDirtyBlocks = () => {
     if (liveReasoning)
       reasoning.refresh(liveReasoning.id);
+    if (liveThinking)
+      liveThinking.body.replaceChildren(renderMarkdown(liveThinking.content));
     for (const tb of dirtyBlocks) {
       const raw = textRaw.get(tb) ?? "";
       tb.innerHTML = "";
@@ -13805,6 +13835,10 @@ function createStreamingAssistant(deps, source, compaction = false) {
     appendToken(token) {
       if (token.length === 0)
         return;
+      if (liveThinking) {
+        flushDirtyBlocks();
+        liveThinking = null;
+      }
       if (!textBlock) {
         textBlock = el2("div", "la-msg-block la-text-block");
         bubble.appendChild(textBlock);
@@ -13817,6 +13851,17 @@ function createStreamingAssistant(deps, source, compaction = false) {
     appendReasoning(token) {
       if (token.length === 0)
         return;
+      if (splitThinking) {
+        if (!liveThinking) {
+          const thinking = buildThinkingBlock();
+          liveThinking = { body: thinking.body, content: "" };
+          bubble.append(thinking.root);
+          textBlock = null;
+        }
+        liveThinking.content = (liveThinking.content + token).slice(-24000);
+        scheduleStreamingRender();
+        return;
+      }
       if (!reasoning.root.parentElement)
         bubble.prepend(reasoning.root);
       if (!liveReasoning) {
@@ -13832,9 +13877,13 @@ function createStreamingAssistant(deps, source, compaction = false) {
       scheduleStreamingRender();
     },
     startTool(callId, name, args) {
+      if (liveThinking) {
+        flushDirtyBlocks();
+        liveThinking = null;
+      }
       textBlock = null;
       liveReasoning = null;
-      if (!reasoning.root.parentElement)
+      if (!splitThinking && !reasoning.root.parentElement)
         bubble.prepend(reasoning.root);
       if (!activity.root.parentElement)
         bubble.prepend(activity.root);
@@ -15342,6 +15391,16 @@ function mountWorkspacePanel(deps) {
   };
 }
 
+// src/state/assistant-blocks.ts
+function reclassifyTextAsReasoning(blocks, fromIndex) {
+  const cut = Math.max(0, Math.min(fromIndex, blocks.length));
+  const turn = blocks.slice(cut);
+  const content = turn.map((b) => b.type === "text" || b.type === "reasoning" ? b.content : "").filter((t) => t.trim().length > 0).join(`
+`);
+  const rest = turn.filter((b) => b.type !== "text" && b.type !== "reasoning");
+  return [...blocks.slice(0, cut), ...content ? [{ type: "reasoning", content }] : [], ...rest];
+}
+
 // src/ui/agent-event-handler.ts
 var turnStartBlocks = 0;
 function setTurnStartBlocks(n) {
@@ -15388,6 +15447,17 @@ function handleAgentEvent(ev, ctx) {
         last.content = (last.content + ev.token).slice(-24000);
       else
         a.blocks.push({ type: "reasoning", content: ev.token });
+      return;
+    }
+    case "llm_reclassified": {
+      ctx.rebindCurrentAssistantMessage();
+      const a = ctx.state.currentAssistantMessage;
+      if (!a)
+        return;
+      const boundary = turnStartBlocks;
+      a.blocks = reclassifyTextAsReasoning(a.blocks, boundary);
+      ctx.rebuildStreamingTurn();
+      turnStartBlocks = boundary;
       return;
     }
     case "tool_started":
@@ -17446,6 +17516,8 @@ function mountDrawer(ctx) {
     return id ? { ...msg, connectionId: id } : msg;
   };
   const refreshLists = () => {
+    if (!state.settings)
+      sendBackend({ type: "get_settings" });
     sendBackend({ type: "list_characters" });
     sendBackend({ type: "list_connections" });
     sendBackend({ type: "list_sessions" });
@@ -17923,6 +17995,15 @@ Force-revert anyway (this overwrites the external change)?`;
     },
     estimateSize: (msg) => msg.role === "user" ? 80 : 280
   });
+  const refreshRenderedMessages = () => {
+    if (!state.sessionId || state.messages.length === 0)
+      return;
+    if (state.editingMessageId)
+      virtualizer.clearExcept(state.editingMessageId);
+    else
+      virtualizer.clear();
+    virtualizer.setCount();
+  };
   const rerenderThread = () => {
     state.loading = false;
     if (!state.sessionId || state.messages.length === 0) {
@@ -17980,6 +18061,7 @@ Revert those edits to the character now, or leave them applied?`;
   };
   function makeThreadDeps() {
     return {
+      reasoningDisplay: state.settings?.reasoningDisplay ?? "combined",
       getMessageSource: (id) => messageReader.source(state.sessionId, id),
       onRevertEdit: async (editId) => {
         const scope = state.edits.find((e) => e.id === editId)?.scope ?? activeScope();
@@ -18619,6 +18701,14 @@ Revert those edits to the character now, or leave them applied?`;
     reasoningRow.appendChild(reasoningSelect);
     wrap.appendChild(reasoningRow);
     wrap.appendChild(el9("div", "la-settings-hint", "Thinking budget for agent turns only. Inherit keeps the connection's own reasoning settings; Off disables thinking on models that allow it."));
+    const thinkingStepsRow = el9("div", "la-settings-row");
+    thinkingStepsRow.append(el9("label", "la-settings-row-label", "Show thinking per step"));
+    const thinkingStepsInput = document.createElement("input");
+    thinkingStepsInput.type = "checkbox";
+    thinkingStepsInput.className = "la-checkbox";
+    thinkingStepsRow.appendChild(thinkingStepsInput);
+    wrap.appendChild(thinkingStepsRow);
+    wrap.appendChild(el9("div", "la-settings-hint", "Shows each thinking block where it happened in the reply. Off groups all thinking into one Reasoning panel."));
     const retriesRow = el9("div", "la-settings-row");
     retriesRow.append(el9("label", "la-settings-row-label", "Automatic retries"));
     const retriesInput = document.createElement("input");
@@ -18807,6 +18897,7 @@ Revert those edits to the character now, or leave them applied?`;
       toolCapInput.value = s.toolOutputCapTokens ? String(s.toolOutputCapTokens) : "";
       cacheModeSelect.value = s.cacheMode ?? "full";
       reasoningSelect.value = s.reasoningEffort ?? "inherit";
+      thinkingStepsInput.checked = s.reasoningDisplay === "steps";
       parallelToolsInput.checked = s.parallelToolCalls ?? true;
       autoCompactionInput.checked = s.autoCompaction ?? true;
       debugLogInput.checked = s.debugLogging ?? false;
@@ -18975,6 +19066,7 @@ Revert those edits to the character now, or leave them applied?`;
         parallelToolCalls: parallelToolsInput.checked,
         autoCompaction: autoCompactionInput.checked,
         reasoningEffort: reasoningSelect.value,
+        reasoningDisplay: thinkingStepsInput.checked ? "steps" : "combined",
         tpmLimit: parsePosInt(tpmInput.value),
         rpmLimit: parsePosInt(rpmInput.value),
         autoRetries: coerceAutoRetries(retriesInput.value.trim() ? Number(retriesInput.value) : undefined),
@@ -19052,7 +19144,7 @@ Revert those edits to the character now, or leave them applied?`;
     for (const inp of [personaArea, promptArea, jbArea, wsCapInput, toolCapInput, tpmInput, rpmInput, retriesInput]) {
       inp.addEventListener("blur", () => commit());
     }
-    for (const inp of [jbPlacement, cacheModeSelect, parallelToolsInput, autoCompactionInput, debugLogInput, changeApprovalInput, reasoningSelect]) {
+    for (const inp of [jbPlacement, cacheModeSelect, parallelToolsInput, autoCompactionInput, debugLogInput, changeApprovalInput, reasoningSelect, thinkingStepsInput]) {
       inp.addEventListener("change", () => commit());
     }
     organizeSettings(wrap);
@@ -19736,6 +19828,7 @@ ${t}` : t);
     state.streamingAssistant?.setLoading(false);
   };
   const makeStreamingHandle = (id) => createStreamingAssistant({
+    reasoningDisplay: state.settings?.reasoningDisplay ?? "combined",
     onRevertEdit: async (editId) => {
       const scope = state.edits.find((e) => e.id === editId)?.scope ?? activeScope();
       if (!scope)
@@ -20378,7 +20471,8 @@ ${t}` : t);
         listener?.(msg.error);
         break;
       }
-      case "settings_pushed":
+      case "settings_pushed": {
+        const priorReasoningDisplay = state.settings?.reasoningDisplay ?? "combined";
         state.settings = {
           persona: msg.persona,
           systemPromptOverride: msg.systemPromptOverride,
@@ -20401,6 +20495,7 @@ ${t}` : t);
           debugLogging: msg.debugLogging,
           requireChangeApproval: msg.requireChangeApproval,
           ...msg.reasoningEffort !== undefined ? { reasoningEffort: msg.reasoningEffort } : {},
+          ...msg.reasoningDisplay !== undefined ? { reasoningDisplay: msg.reasoningDisplay } : {},
           ...msg.askMaxQuestions !== undefined ? { askMaxQuestions: msg.askMaxQuestions } : {},
           ...msg.askMaxOptions !== undefined ? { askMaxOptions: msg.askMaxOptions } : {},
           ...msg.askHeaderMaxChars !== undefined ? { askHeaderMaxChars: msg.askHeaderMaxChars } : {},
@@ -20410,8 +20505,11 @@ ${t}` : t);
         };
         for (const h of settingsListeners.handlers)
           h();
+        if ((state.settings.reasoningDisplay ?? "combined") !== priorReasoningDisplay)
+          refreshRenderedMessages();
         updateCompactButton();
         break;
+      }
       case "session_mode_set":
         if (msg.sessionId !== state.sessionId)
           break;

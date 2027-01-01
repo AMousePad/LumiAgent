@@ -21,6 +21,7 @@ import { mountLoading, type LoadingHandle } from "./loading";
 const MAX_ARGS_PREVIEW = 80;
 
 export interface ChatThreadDeps {
+  readonly reasoningDisplay?: "combined" | "steps";
   getMessageSource?(messageId: string): MessageSource;
   onRevertEdit(editId: string): Promise<void>;
   onRevertManyEdits?(editIds: readonly string[]): Promise<void>;
@@ -697,6 +698,23 @@ function timelineStep(block: ChatAssistantMessage["blocks"][number], index: numb
   } };
 }
 
+function buildThinkingBlock(onOpen?: (body: HTMLElement) => void): { root: HTMLElement; body: HTMLElement } {
+  const root = el("div", "la-reasoning la-msg-block");
+  const toggle = el("button", "la-reasoning-toggle", "▸ Thinking") as HTMLButtonElement;
+  toggle.type = "button";
+  toggle.setAttribute("aria-expanded", "false");
+  const body = el("div", "la-reasoning-body");
+  let opened = false;
+  toggle.addEventListener("click", () => {
+    const open = root.classList.toggle("is-open");
+    toggle.textContent = open ? "▾ Thinking" : "▸ Thinking";
+    toggle.setAttribute("aria-expanded", String(open));
+    if (open && !opened) { opened = true; onOpen?.(body); }
+  });
+  root.append(toggle, body);
+  return { root, body };
+}
+
 export function isCompactionPlaceholder(block: ChatAssistantMessage["blocks"][number]): boolean {
   return block.type === "text" && block.content === "[Compacting context, writing handoff notes...]";
 }
@@ -742,7 +760,8 @@ export function renderStaticAssistant(msg: ChatAssistantMessage, deps: ChatThrea
   activity.setActive(msg.status === "streaming");
   progress.update(msg.activity && msg.status !== "streaming" ? { ...msg.activity, phase: msg.status, thinkingSince: undefined } : msg.activity);
   if (msg.blocks.some(block => block.type === "tool") || msg.preview?.toolCount) bubble.append(activity.root);
-  if (msg.blocks.some(block => block.type === "tool" || block.type === "reasoning") || msg.preview?.toolCount) bubble.append(reasoning.root);
+  const splitThinking = deps.reasoningDisplay === "steps";
+  if (!splitThinking && (msg.blocks.some(block => block.type === "tool" || block.type === "reasoning") || msg.preview?.toolCount)) bubble.append(reasoning.root);
 
 
   for (const [index, block] of msg.blocks.entries()) {
@@ -757,6 +776,13 @@ export function renderStaticAssistant(msg: ChatAssistantMessage, deps: ChatThrea
       if (truncated && source) mountInlineContent(textBlock, offset => source.detail(blockIndex, offset), true);
     } else if (block.type === "warning") {
       bubble.append(runNotice(block.message));
+    } else if (block.type === "reasoning" && splitThinking) {
+      // Whitespace is checked only on complete content, a clipped preview can be empty.
+      if (!msg.preview?.truncated && block.content.trim().length === 0) continue;
+      const thinking = buildThinkingBlock(source && msg.preview?.truncated
+        ? body => mountInlineContent(body, offset => source.detail(blockIndex, offset), true) : undefined);
+      thinking.body.append(renderMarkdown(block.content));
+      bubble.append(thinking.root);
     } else if (block.type === "reasoning") {
       reasoning.add(timelineStep(block, blockIndex, activity.reveal, source));
     } else if (block.type === "tool") {
@@ -881,6 +907,8 @@ export function createStreamingAssistant(deps: ChatThreadDeps, source?: MessageS
   let textBlock: HTMLElement | null = null;
   let liveReasoning: { id: string; content: string } | null = null;
   let reasoningSequence = 0;
+  const splitThinking = deps.reasoningDisplay === "steps";
+  let liveThinking: { body: HTMLElement; content: string } | null = null;
   const activity = createActivitySummary(source ? { load: async (start, callId) => {
     const page = await source.activity("tools", start, callId);
     return { ...page, steps: page.items.flatMap(({ block, blockIndex }): ActivityStep[] => block.type !== "tool" ? [] : [{ id: block.call_id, title: block.name, state: block.is_error ? "error" : block.result === undefined ? "running" : "done", render() {
@@ -911,6 +939,7 @@ export function createStreamingAssistant(deps: ChatThreadDeps, source?: MessageS
   let pendingRenderTimer: ReturnType<typeof setTimeout> | null = null;
   const flushDirtyBlocks = (): void => {
     if (liveReasoning) reasoning.refresh(liveReasoning.id);
+    if (liveThinking) liveThinking.body.replaceChildren(renderMarkdown(liveThinking.content));
     for (const tb of dirtyBlocks) {
       const raw = textRaw.get(tb) ?? "";
       tb.innerHTML = "";
@@ -951,6 +980,7 @@ export function createStreamingAssistant(deps: ChatThreadDeps, source?: MessageS
     },
     appendToken(token) {
       if (token.length === 0) return;
+      if (liveThinking) { flushDirtyBlocks(); liveThinking = null; }
       if (!textBlock) {
         textBlock = el("div", "la-msg-block la-text-block");
         bubble.appendChild(textBlock);
@@ -962,6 +992,17 @@ export function createStreamingAssistant(deps: ChatThreadDeps, source?: MessageS
     },
     appendReasoning(token) {
       if (token.length === 0) return;
+      if (splitThinking) {
+        if (!liveThinking) {
+          const thinking = buildThinkingBlock();
+          liveThinking = { body: thinking.body, content: "" };
+          bubble.append(thinking.root);
+          textBlock = null;
+        }
+        liveThinking.content = (liveThinking.content + token).slice(-24000);
+        scheduleStreamingRender();
+        return;
+      }
       if (!reasoning.root.parentElement) bubble.prepend(reasoning.root);
       if (!liveReasoning) {
         const record = { id: `live-reasoning-${reasoningSequence++}`, content: "" }; liveReasoning = record;
@@ -972,9 +1013,10 @@ export function createStreamingAssistant(deps: ChatThreadDeps, source?: MessageS
     },
     startTool(callId, name, args) {
       // End any open text block so subsequent tokens start a new one after the tool card.
+      if (liveThinking) { flushDirtyBlocks(); liveThinking = null; }
       textBlock = null;
       liveReasoning = null;
-      if (!reasoning.root.parentElement) bubble.prepend(reasoning.root);
+      if (!splitThinking && !reasoning.root.parentElement) bubble.prepend(reasoning.root);
       if (!activity.root.parentElement) bubble.prepend(activity.root);
       const record: { name: string; args: Record<string, unknown>; result?: string; error?: boolean; subcalls?: readonly SubcallRecord[] } = { name, args };
       toolStates.set(callId, record);
